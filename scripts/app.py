@@ -916,8 +916,10 @@ with tab_config:
             config_data["trading"]["take_profit_percentage"] = new_tp
             config_data["dry_run"] = new_dry_run
 
-            with open(CONFIG_PATH, "w") as f:
+            tmp_path = CONFIG_PATH + ".tmp"
+            with open(tmp_path, "w") as f:
                 yaml.dump(config_data, f, default_flow_style=False, allow_unicode=True)
+            os.replace(tmp_path, CONFIG_PATH)  # the bot never reads a half-written config
             st.success("✅ Configuration saved to config.yaml")
         except Exception as e:
             st.error(f"Failed to save: {e}")

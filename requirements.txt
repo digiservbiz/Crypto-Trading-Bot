@@ -1,3 +1,7 @@
+# Top-level dependencies. Exact pinned versions live in requirements.lock —
+# regenerate it after editing this file:
+#   uv pip compile requirements.txt --python-version 3.11 -o requirements.lock
+
 ccxt
 pandas
 numpy
@@ -10,7 +14,6 @@ pyyaml
 streamlit
 plotly>=5.18.0
 prometheus-client
-python-telegram-bot
 pytest
 flair
 requests

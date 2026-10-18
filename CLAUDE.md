@@ -170,10 +170,28 @@ Circuit breaker state is stored in the `trading-risk` memory namespace and survi
   `unreconciled` in `data/state/trading-state.json` until an operator checks the exchange.
 - Dry-run is the default. Live requires `dry_run: false` in the config; `--dry-run` or a
   truthy `DRY_RUN` env var always forces dry-run, and the env var can never enable live.
+- Spot accounts are long-only: sell signals with no open position are skipped unless
+  `trading.allow_short: true` (margin/futures accounts only). Backtests follow the same
+  `allow_short` setting (default false).
+
+### Model files
+Model files are pickle-based, so `scripts/inference/ai_engine.py` only loads a model whose
+SHA-256 matches `models/manifest.json`. Training scripts record the hash automatically; to
+approve models trained before this check, run `python -m scripts.model_integrity --record-all`.
+
+### Backtests
+Signals use bar *i*'s close and fill at bar *i+1*'s open, with 0.1% fees plus 0.05% slippage
+per side. The z-threshold is tuned on each training window and then applied unchanged to the
+test window. Sharpe/Sortino are annualized by trades per year over the tested period.
+
+### Dependencies
+`requirements.txt` lists top-level packages; exact versions are pinned in `requirements.lock`
+(used by both Dockerfiles). Regenerate with
+`uv pip compile requirements.txt --python-version 3.11 -o requirements.lock`.
 
 ### Risk Thresholds (per trade)
-- VaR (95% confidence) ≤ 2% of portfolio
-- CVaR (95%) ≤ 3% of portfolio
+- VaR (95%, one-day horizon, total exposure) ≤ 2% of portfolio
+- CVaR (95%, one-day horizon, total exposure) ≤ 3% of portfolio
 - Portfolio max drawdown ≤ 15%
 - Sharpe ratio > 1.5 (rolling 30-day)
 - Pairwise correlation ≤ 0.85
@@ -200,7 +218,7 @@ class RegimeVerdict:
 class SignalProposal:
     symbol: str
     side: str               # buy | sell
-    size_pct: float         # % of portfolio to allocate
+    size_pct: float         # fraction of portfolio to allocate (0.05 = 5%)
     confidence: float       # 0.0 – 1.0
     strategy_name: str      # momentum | mean-reversion | pairs | adaptive
     anomaly_type: str       # spike | drift | flatline | oscillation | pattern-break | cluster-outlier
@@ -216,7 +234,7 @@ class SignalProposal:
 class RiskDecision:
     signal_id: str          # references SignalProposal.signal_id
     decision: str           # approve | reject
-    adjusted_size_pct: float
+    adjusted_size_pct: float  # approved fraction of portfolio (0.05 = 5%)
     var_95: float
     cvar_95: float
     sharpe_ratio: float

@@ -100,6 +100,15 @@ def _is_running() -> bool:
     return not os.path.exists(BOT_STOP_FILE)
 
 
+def _atomic_write_json(path: str, data: Any, **kwargs: Any) -> None:
+    """Write JSON via temp file + rename so readers never see a partial file."""
+    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+    tmp = f"{path}.{os.getpid()}.tmp"
+    with open(tmp, "w") as f:
+        json.dump(data, f, **kwargs)
+    os.replace(tmp, path)
+
+
 def _ichimoku_midprice(high: pd.Series, low: pd.Series, period: int) -> pd.Series:
     """(highest high + lowest low) / 2 over `period` bars — the core Ichimoku line."""
     return (high.rolling(period).max() + low.rolling(period).min()) / 2
@@ -190,7 +199,6 @@ def _write_chart_data(symbol: str, df: pd.DataFrame, n_candles: int = 200) -> No
             chunk["timestamp"] = [int(datetime.now(timezone.utc).timestamp()) - (len(chunk) - i) * 300
                                    for i in range(len(chunk))]
 
-        os.makedirs(os.path.dirname(CHART_DATA_PATH), exist_ok=True)
         existing: dict = {}
         if os.path.exists(CHART_DATA_PATH):
             try:
@@ -202,8 +210,7 @@ def _write_chart_data(symbol: str, df: pd.DataFrame, n_candles: int = 200) -> No
         existing[symbol] = chunk.to_dict(orient="list")
         existing["_updated_at"] = datetime.now(timezone.utc).isoformat()
 
-        with open(CHART_DATA_PATH, "w") as f:
-            json.dump(existing, f)
+        _atomic_write_json(CHART_DATA_PATH, existing)
     except Exception as exc:
         logger.debug("Chart data write failed: %s", exc)
 
@@ -284,9 +291,7 @@ def _write_bot_state(
     }
 
     try:
-        os.makedirs(os.path.dirname(BOT_STATE_PATH), exist_ok=True)
-        with open(BOT_STATE_PATH, "w") as f:
-            json.dump(state, f, indent=2, default=str)
+        _atomic_write_json(BOT_STATE_PATH, state, indent=2, default=str)
     except Exception as exc:
         logger.debug("Could not write bot state: %s", exc)
 
@@ -598,9 +603,10 @@ def _atr_ratio(df: pd.DataFrame) -> float:
     return recent / avg if avg > 0 else 1.0
 
 
-def _max_pairwise_correlation(closes: Dict[str, list]) -> float:
+def _pairwise_correlations(closes: Dict[str, list]) -> Dict[str, Dict[str, float]]:
+    """Absolute return correlation for every symbol pair, as a nested dict."""
     import itertools
-    max_corr = 0.0
+    matrix: Dict[str, Dict[str, float]] = {s: {} for s in closes}
     for s1, s2 in itertools.combinations(closes, 2):
         c1, c2 = closes[s1], closes[s2]
         n = min(len(c1), len(c2))
@@ -611,8 +617,13 @@ def _max_pairwise_correlation(closes: Dict[str, list]) -> float:
         if np.std(r1) > 0 and np.std(r2) > 0:
             corr = abs(float(np.corrcoef(r1, r2)[0, 1]))
             if not np.isnan(corr):
-                max_corr = max(max_corr, corr)
-    return max_corr
+                matrix[s1][s2] = matrix[s2][s1] = corr
+    return matrix
+
+
+def _max_pairwise_correlation(closes: Dict[str, list]) -> float:
+    matrix = _pairwise_correlations(closes)
+    return max((c for row in matrix.values() for c in row.values()), default=0.0)
 
 
 def _handle_unknown_order(
@@ -661,6 +672,9 @@ def run_bot(config: Dict[str, Any], dry_run: bool = True) -> None:
     symbols = config["data"]["symbols"]
     timeframe = config["data"]["timeframe"]
     candles = max(int(config["data"].get("lookback", MIN_CANDLES)), MIN_CANDLES)
+    # Spot accounts cannot short: sell signals with no position are skipped
+    # unless the account supports it (margin/futures) and allow_short is set.
+    allow_short = bool(config.get("trading", {}).get("allow_short", False))
 
     if not dry_run and not exchange.has_credentials:
         raise RuntimeError("Live trading requested but exchange API keys are not set")
@@ -743,6 +757,7 @@ def run_bot(config: Dict[str, Any], dry_run: bool = True) -> None:
                         "portfolio_peak": pnl["portfolio_peak"],
                         "open_positions": state.risk_positions(current_prices),
                         "atr_ratio": _atr_ratio(df),
+                        "correlations": _pairwise_correlations(symbol_close_cache),
                     }
                     risk_decision = orchestrator.run_pipeline(
                         df=df, symbols=[symbol], ai_engine=ai_engine,
@@ -772,6 +787,10 @@ def run_bot(config: Dict[str, Any], dry_run: bool = True) -> None:
                     if not risk_decision.is_approved():
                         PIPELINE_REJECTIONS.inc()
                         pipeline_stats["rejections"] += 1
+                        continue
+
+                    if signal_proposal is not None and signal_proposal.side == "sell" and not allow_short:
+                        logger.info("[%s] Sell signal skipped — no position and shorting disabled", symbol)
                         continue
 
                     PIPELINE_APPROVALS.inc()

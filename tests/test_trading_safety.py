@@ -360,3 +360,124 @@ class TestBacktestSignificance:
         wins = [{"return": r} for r in np.random.default_rng(0).normal(0.01, 0.005, 40)]
         monkeypatch.setattr(agent, "_run_simulation", lambda **kw: wins)
         assert agent._run_monte_carlo(_df(300), {"strategy_type": "momentum"}) < 0.05
+
+
+# ---------------------------------------------------------------------------
+# Backtest realism
+# ---------------------------------------------------------------------------
+
+def _flat(n=20):
+    """Flat-ish prices with a little noise (a perfectly flat window has std 0)."""
+    return list(100.0 + 0.1 * np.sin(np.arange(n)))
+
+
+class TestBacktestRealism:
+    def test_fills_at_next_bar_open_not_signal_close(self):
+        agent = BacktestEngineerAgent(CONFIG)
+        close = np.array(_flat() + [110.0] + [110.0] * 10)
+        open_ = close.copy()
+        open_[21] = 120.0  # next bar gaps up after the signal bar
+        trades = agent._run_simulation(close, np.ones_like(close), "momentum", 20, 1.5,
+                                       0.0, open_=open_, slippage=0.0)
+        assert trades and trades[0]["entry_idx"] == 21
+        assert trades[0]["entry_price"] == pytest.approx(120.0)
+
+    def test_spot_backtest_takes_no_shorts_by_default(self):
+        agent = BacktestEngineerAgent(CONFIG)
+        close = np.array(_flat() + [80.0] + [80.0] * 10)
+        assert agent._run_simulation(close, np.ones_like(close), "momentum", 20, 1.5, 0.001) == []
+        shorts = agent._run_simulation(close, np.ones_like(close), "momentum", 20, 1.5, 0.001,
+                                       allow_short=True)
+        assert shorts and shorts[0]["direction"] == "short"
+
+    def test_open_position_at_end_is_closed_not_dropped(self):
+        agent = BacktestEngineerAgent(CONFIG)
+        close = np.array(_flat() + [110.0, 111.0])
+        trades = agent._run_simulation(close, np.ones_like(close), "momentum", 20, 1.5, 0.0)
+        assert trades and trades[-1]["forced_exit"] is True
+
+    def test_costs_include_slippage(self):
+        agent = BacktestEngineerAgent(CONFIG)
+        close = np.array(_flat() + [110.0] + [110.0] * 10)
+        no_slip = agent._run_simulation(close, np.ones_like(close), "momentum", 20, 1.5, 0.001, slippage=0.0)
+        slip = agent._run_simulation(close, np.ones_like(close), "momentum", 20, 1.5, 0.001)
+        assert slip[0]["return"] < no_slip[0]["return"]
+
+    def test_millisecond_timestamps_give_real_month_length(self):
+        agent = BacktestEngineerAgent(CONFIG)
+        df = _df(300)  # ccxt-style ms timestamps, 5-minute bars
+        df["timestamp"] += 1_700_000_000_000
+        assert agent._estimate_rows_per_month(df) == 30 * 288
+
+    def test_threshold_is_tuned_on_training_data(self, monkeypatch):
+        agent = BacktestEngineerAgent(CONFIG)
+        seen = []
+        real = agent._run_simulation
+
+        def spy(**kw):
+            seen.append(kw["z_threshold"])
+            return real(**kw)
+        monkeypatch.setattr(agent, "_run_simulation", spy)
+        df = _df(400)
+        agent._simulate_strategy(df.iloc[:300], df.iloc[300:], {"strategy_type": "momentum"}, 0)
+        assert set(seen[:-1]) == {1.0, 1.5, 2.0, 2.5, 3.0}  # grid on train, then one test run
+
+
+# ---------------------------------------------------------------------------
+# VaR horizon, exposure and pairwise correlation
+# ---------------------------------------------------------------------------
+
+class TestRiskMeasures:
+    def test_var_scales_with_holding_horizon(self, risk_path):
+        returns = np.random.default_rng(0).normal(0, 0.002, 200)
+        one_bar = dict(CONFIG, risk={"var_horizon_hours": 5 / 60})
+        day = dict(CONFIG, risk={"var_horizon_hours": 24})
+        v1 = RiskAnalystAgent(one_bar)._compute_var(returns, 1_000, 10_000)
+        v24 = RiskAnalystAgent(day)._compute_var(returns, 1_000, 10_000)
+        assert v24 == pytest.approx(v1 * np.sqrt(288), rel=1e-6)
+
+    def test_existing_exposure_counts_toward_var(self, risk_path):
+        agent = RiskAnalystAgent(CONFIG)
+        df = _df(drift=0.002)
+        sig = _signal(confidence=0.95)
+        alone = agent.evaluate(sig, _portfolio(), df)
+        crowded = agent.evaluate(
+            _signal(confidence=0.95),
+            _portfolio(positions={"ETH/USDT": {"side": "buy", "value": 6_000.0}}), df,
+        )
+        assert crowded.var_95 > alone.var_95 or crowded.decision == "reject"
+
+    def test_correlation_only_against_held_symbols(self, risk_path):
+        agent = RiskAnalystAgent(CONFIG)
+        positions = {"ETH/USDT": {"side": "buy", "value": 500.0}}
+        corr = {"BTC/USDT": {"ETH/USDT": 0.2, "SOL/USDT": 0.95}}
+        _, _ = agent._check_circuit_breakers(0.0, 0.0, 10_000, 10_000, _signal(), positions, 1.0, corr)
+        hard, _ = agent._check_circuit_breakers(0.0, 0.0, 10_000, 10_000, _signal(), positions, 1.0, corr)
+        assert hard is None  # SOL isn't held, so its correlation doesn't block BTC
+        corr["BTC/USDT"]["ETH/USDT"] = 0.9
+        hard, _ = agent._check_circuit_breakers(0.0, 0.0, 10_000, 10_000, _signal(), positions, 1.0, corr)
+        assert hard and "with ETH/USDT" in hard
+
+    def test_pairwise_correlation_matrix_is_symmetric(self):
+        rng = np.random.default_rng(0)
+        base = np.cumprod(1 + rng.normal(0, 0.01, 100)) * 100
+        closes = {"A": base.tolist(), "B": (base * 2).tolist()}
+        m = bot._pairwise_correlations(closes)
+        assert m["A"]["B"] == pytest.approx(1.0) and m["B"]["A"] == m["A"]["B"]
+
+
+# ---------------------------------------------------------------------------
+# Model file integrity
+# ---------------------------------------------------------------------------
+
+class TestModelIntegrity:
+    def test_unrecorded_or_tampered_model_is_refused(self, tmp_path):
+        from scripts.model_integrity import record_model, verify_model
+        model = tmp_path / "anomaly" / "model.joblib"
+        model.parent.mkdir()
+        model.write_bytes(b"trusted")
+        assert verify_model(str(model), str(tmp_path)) is False
+        record_model(str(model), str(tmp_path))
+        assert verify_model(str(model), str(tmp_path)) is True
+        model.write_bytes(b"tampered")
+        assert verify_model(str(model), str(tmp_path)) is False

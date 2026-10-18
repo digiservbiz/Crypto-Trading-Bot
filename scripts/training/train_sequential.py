@@ -8,6 +8,7 @@ import pandas as pd
 import numpy as np
 import yaml
 import os
+from scripts.model_integrity import record_model
 
 
 def _ichimoku_midprice(high: pd.Series, low: pd.Series, period: int) -> pd.Series:
@@ -149,7 +150,7 @@ def train(config):
 
         # Callbacks
         checkpoint_cb = ModelCheckpoint(
-            dirpath=f"models/{model_type}",
+            dirpath=os.path.join(config['inference']['models_dir'], model_type),
             filename=f"{symbol.replace('/', '_')}_model",
             save_top_k=1,
             monitor='train_loss'
@@ -167,6 +168,8 @@ def train(config):
 
         # Train
         trainer.fit(model, dm)
+        if checkpoint_cb.best_model_path:
+            record_model(checkpoint_cb.best_model_path, config['inference']['models_dir'])
         print(f"--- Finished training for {symbol} ---")
 
 if __name__ == "__main__":

@@ -82,7 +82,7 @@ class SignalProposal:
     """
     symbol: str  # Trading pair (e.g., "BTC/USDT")
     side: str  # "buy" | "sell"
-    size_pct: float  # Percentage of portfolio to allocate (0.0–1.0)
+    size_pct: float  # Fraction of portfolio to allocate (0.05 = 5%)
     confidence: float  # 0.0–1.0 signal confidence
     strategy_name: str  # momentum | mean-reversion | pairs | adaptive
     anomaly_type: str  # Z-score anomaly classification
@@ -123,7 +123,7 @@ class RiskDecision:
     """
     signal_id: str  # References SignalProposal.signal_id
     decision: str  # "approve" | "reject"
-    adjusted_size_pct: float  # Kelly-adjusted, circuit-breaker-modified size
+    adjusted_size_pct: float  # Kelly-adjusted, circuit-breaker-modified fraction (0.05 = 5%)
     var_95: float  # Value at Risk at 95% confidence
     cvar_95: float  # Conditional Value at Risk at 95% confidence
     sharpe_ratio: float  # Rolling 30-day Sharpe ratio

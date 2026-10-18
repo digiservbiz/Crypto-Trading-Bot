@@ -42,6 +42,7 @@ CORRELATION_THRESHOLD = 0.85     # Max pairwise correlation
 CONCENTRATION_LIMIT = 0.10       # Max single-asset portfolio concentration
 VOLATILITY_SPIKE_RATIO = 2.0     # ATR ratio triggering size reduction
 KELLY_FRACTION = 0.25            # Quarter-Kelly for safety
+DEFAULT_VAR_HORIZON_HOURS = 24   # VaR/CVaR measured over a one-day holding period
 WEEKLY_REDUCTION_DURATION_S = 7 * 24 * 3600  # Weekly reduction lasts one week
 
 # Bars per year for each supported candle timeframe (crypto trades 24/7)
@@ -87,6 +88,8 @@ class RiskAnalystAgent(BaseAgent):
         """
         super().__init__(AgentRole.RISK_ANALYST, config)
         self._bars_per_year = _bars_per_year(config.get("data", {}).get("timeframe", "5m"))
+        horizon_hours = config.get("risk", {}).get("var_horizon_hours", DEFAULT_VAR_HORIZON_HOURS)
+        self._var_horizon_bars = max(1.0, self._bars_per_year / (365 * 24) * horizon_hours)
         self._state = self._load_state()
 
     def evaluate(
@@ -98,11 +101,12 @@ class RiskAnalystAgent(BaseAgent):
         """Evaluate a signal proposal and return a risk decision.
 
         This is the primary method. It runs all checks in order:
-        1. Circuit breakers (hard stops)
-        2. VaR/CVaR assessment
-        3. Kelly criterion sizing
-        4. Sharpe ratio check
-        5. Correlation check
+        1. Circuit breakers (hard stops; soft breakers recorded for sizing)
+        2. Directional Sharpe ratio
+        3. Kelly criterion sizing (no edge → reject)
+        4. Soft breaker size reductions and the Sharpe gate
+        5. Concentration headroom and the 10% cap
+        6. VaR/CVaR on total exposure over the holding horizon
 
         Args:
             signal_proposal: The SignalProposal from trading-strategist.
@@ -126,6 +130,7 @@ class RiskAnalystAgent(BaseAgent):
             portfolio_peak = float(portfolio_state.get("portfolio_peak", balance))
             open_positions = portfolio_state.get("open_positions", {})
             atr_ratio = float(portfolio_state.get("atr_ratio", 1.0))
+            correlations = portfolio_state.get("correlations")
 
             if balance <= 0:
                 return self._reject_decision(
@@ -141,25 +146,22 @@ class RiskAnalystAgent(BaseAgent):
                 signal_proposal=signal_proposal,
                 open_positions=open_positions,
                 atr_ratio=atr_ratio,
+                correlations=correlations,
             )
 
             if hard_reason is not None:
                 self._update_state({"last_rejection": hard_reason, "last_check": time.time()})
                 return self._reject_decision(signal_id, True, hard_reason)
 
-            # ---- Step 2: Compute returns for VaR/CVaR ----
+            # ---- Step 2: Per-bar returns ----
             returns = self._compute_returns(df)
+            var_95 = cvar_95 = 0.0  # computed on the final size in Step 8
 
-            # ---- Step 3: Compute VaR and CVaR ----
-            position_value = balance * signal_proposal.size_pct
-            var_95 = self._compute_var(returns, position_value, balance)
-            cvar_95 = self._compute_cvar(returns, position_value, balance)
-
-            # ---- Step 4: Compute Sharpe ratio (in the direction of the trade) ----
+            # ---- Step 3: Compute Sharpe ratio (in the direction of the trade) ----
             directional = returns if signal_proposal.side == "buy" else -returns
             sharpe = self._compute_sharpe(directional)
 
-            # ---- Step 5: Kelly criterion position sizing ----
+            # ---- Step 4: Kelly criterion position sizing ----
             kelly_size = self._kelly_position(
                 signal_proposal.confidence, sharpe, signal_proposal.size_pct
             )
@@ -173,7 +175,7 @@ class RiskAnalystAgent(BaseAgent):
                     signal_id, "reject", 0.0, var_95, cvar_95, sharpe, False, reason
                 )
 
-            # ---- Step 6: Apply every active soft circuit breaker to size ----
+            # ---- Step 5: Apply every active soft circuit breaker to size ----
             adjusted_size = kelly_size
             for breaker in soft_breakers:
                 adjusted_size *= SOFT_BREAKER_MULTIPLIERS[breaker]
@@ -182,23 +184,7 @@ class RiskAnalystAgent(BaseAgent):
                     f"{SOFT_BREAKER_MULTIPLIERS[breaker]} to {adjusted_size:.4f}"
                 )
 
-            # ---- Step 7: Risk threshold checks ----
-            if var_95 > VAR_THRESHOLD:
-                reason = f"VAR_EXCEEDED: VaR {var_95:.3f} > threshold {VAR_THRESHOLD}"
-                self.log_decision(reason, level="warning")
-                return self._full_decision(
-                    signal_id, "reject", 0.0, var_95, cvar_95, sharpe,
-                    True, reason
-                )
-
-            if cvar_95 > CVAR_THRESHOLD:
-                reason = f"CVAR_EXCEEDED: CVaR {cvar_95:.3f} > threshold {CVAR_THRESHOLD}"
-                self.log_decision(reason, level="warning")
-                return self._full_decision(
-                    signal_id, "reject", 0.0, var_95, cvar_95, sharpe,
-                    True, reason
-                )
-
+            # ---- Step 6: Sharpe gate ----
             if sharpe < SHARPE_HALF_SIZE:
                 reason = f"SHARPE_TOO_LOW: Sharpe {sharpe:.3f} < {SHARPE_HALF_SIZE}"
                 self.log_decision(reason, level="warning")
@@ -214,7 +200,7 @@ class RiskAnalystAgent(BaseAgent):
                     f"Sharpe {sharpe:.3f} in [1.0,1.5] — size halved to {adjusted_size:.4f}"
                 )
 
-            # ---- Step 8: Concentration headroom and final cap ----
+            # ---- Step 7: Concentration headroom and final cap ----
             headroom = CONCENTRATION_LIMIT - self._asset_concentration(
                 signal_proposal.symbol, open_positions, balance
             )
@@ -223,6 +209,30 @@ class RiskAnalystAgent(BaseAgent):
                 reason = "CONCENTRATION_LIMIT: no headroom left for this asset"
                 self.log_decision(reason, level="warning")
                 return self._reject_decision(signal_id, True, reason)
+
+            # ---- Step 8: VaR / CVaR on total exposure over the holding horizon ----
+            # Existing positions are added at full weight (assumes they move
+            # together with this asset) — conservative for a crypto book.
+            existing = sum(
+                abs(float(m.get("value", 0.0))) for m in (open_positions or {}).values()
+                if isinstance(m, dict)
+            ) / balance
+            exposure = existing + adjusted_size
+            var_95 = self._compute_var(returns, exposure * balance, balance)
+            cvar_95 = self._compute_cvar(returns, exposure * balance, balance)
+
+            if var_95 > VAR_THRESHOLD:
+                reason = f"VAR_EXCEEDED: VaR {var_95:.4f} > threshold {VAR_THRESHOLD} (exposure {exposure:.3f})"
+                self.log_decision(reason, level="warning")
+                return self._full_decision(
+                    signal_id, "reject", 0.0, var_95, cvar_95, sharpe, True, reason
+                )
+            if cvar_95 > CVAR_THRESHOLD:
+                reason = f"CVAR_EXCEEDED: CVaR {cvar_95:.4f} > threshold {CVAR_THRESHOLD} (exposure {exposure:.3f})"
+                self.log_decision(reason, level="warning")
+                return self._full_decision(
+                    signal_id, "reject", 0.0, var_95, cvar_95, sharpe, True, reason
+                )
 
             self.log_decision(
                 f"APPROVED signal_id={signal_id} | "
@@ -257,6 +267,7 @@ class RiskAnalystAgent(BaseAgent):
         signal_proposal: SignalProposal,
         open_positions: Dict[str, Any],
         atr_ratio: float,
+        correlations: Optional[Dict[str, Dict[str, float]]] = None,
     ) -> Tuple[Optional[str], List[str]]:
         """Check all circuit breakers.
 
@@ -298,11 +309,25 @@ class RiskAnalystAgent(BaseAgent):
         if self._state.get("daily_halt_date") == today:
             return "DAILY_LOSS_HALT: daily loss limit hit — halted until next UTC day", []
 
-        # CB3: Correlation spike — reject positions that add to a correlated book
+        # CB3: Correlation spike — reject a position highly correlated with a holding.
+        # With per-pair correlations, only the candidate vs. held symbols count;
+        # otherwise fall back to the portfolio-wide maximum.
         if open_positions:
-            max_corr = self._state.get("max_pairwise_correlation", 0.0)
+            held = [s for s in open_positions if s != signal_proposal.symbol]
+            if correlations is not None:
+                row = correlations.get(signal_proposal.symbol, {})
+                pairs = {s: row.get(s, 0.0) for s in held}
+                worst = max(pairs, key=pairs.get) if pairs else None
+                max_corr = pairs[worst] if worst else 0.0
+                detail = f"with {worst}" if worst else ""
+            else:
+                max_corr = self._state.get("max_pairwise_correlation", 0.0)
+                detail = "portfolio max"
             if max_corr > CORRELATION_THRESHOLD:
-                reason = f"CORRELATION_SPIKE: max correlation {max_corr:.3f} > {CORRELATION_THRESHOLD}"
+                reason = (
+                    f"CORRELATION_SPIKE: correlation {max_corr:.3f} {detail} "
+                    f"> {CORRELATION_THRESHOLD}"
+                )
                 self.log_decision(reason, level="warning")
                 return reason, []
 
@@ -370,34 +395,35 @@ class RiskAnalystAgent(BaseAgent):
     def _compute_var(
         self, returns: np.ndarray, position_value: float, portfolio_value: float
     ) -> float:
-        """Compute Value at Risk at 95% confidence using historical simulation.
+        """Compute 95% Value at Risk over the holding horizon.
 
-        VaR represents the maximum loss not exceeded at the given confidence level.
-        Returns as a fraction of total portfolio value.
+        Historical per-bar 5th-percentile loss, scaled to the horizon
+        (default one day) by sqrt(time). Returned as a fraction of portfolio value.
         """
         if len(returns) < 10:
             return 0.02  # Conservative default
-        var_return = -float(np.percentile(returns, 5))
+        horizon = math.sqrt(self._var_horizon_bars)
+        var_return = max(0.0, -float(np.percentile(returns, 5))) * horizon
         var_amount = var_return * position_value
         return var_amount / portfolio_value if portfolio_value > 0 else 0.02
 
     def _compute_cvar(
         self, returns: np.ndarray, position_value: float, portfolio_value: float
     ) -> float:
-        """Compute Conditional VaR (Expected Shortfall) at 95% confidence.
+        """Compute 95% Conditional VaR (Expected Shortfall) over the holding horizon.
 
-        CVaR is the mean loss given that VaR is exceeded.
-        Returns as a fraction of total portfolio value.
+        Mean of the worst 5% per-bar returns, scaled by sqrt(horizon bars).
+        Returned as a fraction of portfolio value.
         """
         if len(returns) < 10:
             return 0.03  # Conservative default
+        if portfolio_value <= 0:
+            return 0.03
+        horizon = math.sqrt(self._var_horizon_bars)
         threshold = float(np.percentile(returns, 5))
-        tail_returns = returns[returns < threshold]
-        if len(tail_returns) == 0:
-            return abs(threshold) * position_value / portfolio_value
-        cvar_return = -float(np.mean(tail_returns))
-        cvar_amount = cvar_return * position_value
-        return cvar_amount / portfolio_value if portfolio_value > 0 else 0.03
+        tail_returns = returns[returns <= threshold]
+        cvar_return = max(0.0, -float(np.mean(tail_returns))) * horizon
+        return cvar_return * position_value / portfolio_value
 
     def _compute_sharpe(self, returns: np.ndarray, risk_free_rate: float = 0.05) -> float:
         """Compute an annualized Sharpe ratio from per-bar returns.

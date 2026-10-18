@@ -1,0 +1,17 @@
+.git
+.env
+*.db
+*.db-shm
+*.db-wal
+*.pid
+bot.log
+lightning_logs/
+.claude/
+.claude-flow/
+.swarm/
+data/state/
+data/memory/
+models/
+__pycache__/
+*.pyc
+.pytest_cache/

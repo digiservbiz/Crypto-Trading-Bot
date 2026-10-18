@@ -47,6 +47,8 @@ exchange:
 trading:
   risk_percentage: 0.01
   stop_loss_percentage: 0.02
+  # Spot accounts cannot short. Set true only for margin/futures accounts.
+  allow_short: false
   take_profit_percentage: 0.04
   trailing_stop:
     enabled: true

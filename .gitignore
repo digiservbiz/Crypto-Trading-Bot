@@ -31,3 +31,14 @@ __pycache__/
 *.pyc
 *.pyo
 .pytest_cache/
+
+# Runtime artifacts (databases, daemon state, training logs) — never commit
+*.db
+*.db-shm
+*.db-wal
+*.pid
+bot.log
+lightning_logs/
+.claude-flow/daemon-state.json
+.claude-flow/metrics/
+.claude-flow/security/
