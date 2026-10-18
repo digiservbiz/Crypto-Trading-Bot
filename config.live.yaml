@@ -1,10 +1,14 @@
-# Configuration for the crypto trading bot
+# Live trading configuration — REAL ORDERS.
+# Run with: python -m scripts.bot --config config.live.yaml
+# API keys come from EXCHANGE_API_KEY / EXCHANGE_SECRET_KEY env vars only.
+
+dry_run: false
 
 data:
   sample_data_path: data/sample_ohlcv.csv
-  symbol: 'BTC/USDT'
+  symbols: ['BTC/USDT']
   timeframe: '5m'
-  lookback: 60
+  lookback: 200
 
 models:
   model_type: 'transformer' # Can be 'lstm' or 'transformer'
@@ -32,10 +36,30 @@ inference:
 
 exchange:
   name: 'binance'
-  api_key: 'YOUR_LIVE_API_KEY'
-  secret_key: 'YOUR_LIVE_SECRET_KEY'
+  # Leave blank — set EXCHANGE_API_KEY and EXCHANGE_SECRET_KEY env vars instead
+  api_key: ''
+  secret_key: ''
 
 trading:
   risk_percentage: 0.01
   stop_loss_percentage: 0.02
   take_profit_percentage: 0.04
+  trailing_stop:
+    enabled: true
+    percentage: 0.01
+  dynamic_take_profit:
+    enabled: true
+    volatility_multiplier: 2
+
+sentiment_analysis:
+  enabled: false
+
+telegram:
+  # Leave blank — set TELEGRAM_TOKEN and TELEGRAM_CHAT_ID env vars instead
+  token: ''
+  chat_id: ''
+
+quantmind:
+  cache_path: 'data/research_cache.json'
+  # Research can only shrink an approved position, never grow it
+  research_position_sizing: true

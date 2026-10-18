@@ -890,12 +890,20 @@ with tab_config:
     with st.expander("🧪 Dry Run Mode"):
         dry_run_active = config_data.get("dry_run", True)
         new_dry_run = st.toggle("Enable Dry Run (no real orders)", value=dry_run_active)
+        live_confirmed = True
         if new_dry_run:
             st.success("✅ Dry run ON — bot will simulate trades without real money")
         else:
             st.warning("⚠️ Dry run OFF — bot will place REAL orders on the exchange!")
+            if dry_run_active:
+                live_confirmed = st.text_input(
+                    "Type LIVE to confirm switching to real-money trading"
+                ).strip() == "LIVE"
 
     if st.button("💾 Save Configuration", type="primary"):
+        if not live_confirmed:
+            st.error("Not saved — type LIVE to confirm turning dry run off.")
+            st.stop()
         try:
             config_data.setdefault("exchange", {})["name"] = new_exchange
             config_data.setdefault("data", {})["symbols"] = [
@@ -941,6 +949,9 @@ with st.sidebar:
     dry_run = st.toggle("🧪 Dry Run Mode", value=True, key="sidebar_dry_run")
     if dry_run:
         st.caption("✅ Simulating trades — no real orders")
+    elif config_data.get("dry_run", True):
+        st.caption("ℹ️ Still dry run — live trading also requires `dry_run: false` "
+                   "in the configuration (Config tab).")
     else:
         st.caption("⚠️ LIVE MODE — real orders will be placed!")
 

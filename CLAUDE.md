@@ -151,7 +151,25 @@ The risk-analyst enforces all circuit breakers. When triggered, the circuit brea
 | VIX Spike | Implied volatility > 2x 90-day historical average | Reduce position sizes by 75% |
 | Concentration Limit | Single asset > 10% of total portfolio value | Reject any further increase in that asset |
 
-Circuit breaker state is stored in the `trading-risk` memory namespace and survives restarts.
+Circuit breaker state is stored in the `trading-risk` memory namespace and survives restarts:
+
+- The **drawdown halt is latched**: it stays active until an operator runs
+  `python -m scripts.reset_circuit_breaker --operator "<name>"` (with the bot stopped).
+- The **daily halt** lasts until the next UTC day; the **weekly reduction** lasts one week.
+- An unreadable risk-state file **fails closed** (all entries rejected until reset).
+- Soft breakers combine (weekly 0.5x and volatility 0.25x can both apply).
+- P&L, drawdown and concentration use **total equity** (cash + positions at market),
+  with the peak and day/week baselines persisted in `data/state/trading-state.json`.
+
+### Order execution rules
+- `execute_trade` re-verifies the decision: approved, no breaker, and `signal_id`/symbol
+  matching the `SignalProposal` being executed. Any mismatch blocks the order.
+- Post-approval adjustments (e.g. QuantMind research sizing) may only shrink the size.
+- Exits (trailing stop / take-profit) do not need a `RiskDecision` — reducing exposure is never blocked.
+- If an order's outcome is unknown (timeout/network error) the symbol is blocked under
+  `unreconciled` in `data/state/trading-state.json` until an operator checks the exchange.
+- Dry-run is the default. Live requires `dry_run: false` in the config; `--dry-run` or a
+  truthy `DRY_RUN` env var always forces dry-run, and the env var can never enable live.
 
 ### Risk Thresholds (per trade)
 - VaR (95% confidence) ≤ 2% of portfolio

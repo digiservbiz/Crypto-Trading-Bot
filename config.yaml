@@ -1,10 +1,15 @@
 # Configuration for the crypto trading bot
 
+# Safety: the bot only places real orders when this is explicitly false.
+dry_run: true
+# Starting cash for the simulated (dry-run) account, in USDT
+paper_balance: 10000
+
 data:
   sample_data_path: data/sample_ohlcv.csv
   symbols: ['BTC/USDT', 'ETH/USDT']
   timeframe: '5m'
-  lookback: 60
+  lookback: 200   # minimum 200: Ichimoku needs 77 bars and the volatility breaker 90 rows
 
 models:
   model_type: 'lstm' # Can be 'lstm' or 'transformer'

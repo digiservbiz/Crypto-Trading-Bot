@@ -38,6 +38,7 @@ TRAIN_MONTHS = 6
 TEST_MONTHS = 1
 MIN_WINDOWS = 3
 MIN_ROWS = 200
+NO_LOSS_PROFIT_FACTOR = 10.0  # reported when every trade wins (true value is unbounded)
 
 # Quality gate thresholds
 QUALITY_GATES = {
@@ -321,7 +322,7 @@ class BacktestEngineerAgent(BaseAgent):
             win_rate = len(wins) / len(trades)
             gross_profit = sum(t["return"] for t in wins)
             gross_loss = abs(sum(t["return"] for t in losses))
-            profit_factor = gross_profit / gross_loss if gross_loss > 0 else 2.0
+            profit_factor = gross_profit / gross_loss if gross_loss > 0 else (NO_LOSS_PROFIT_FACTOR if gross_profit > 0 else 0.0)
 
             return {
                 "window": window_num,
@@ -437,17 +438,16 @@ class BacktestEngineerAgent(BaseAgent):
         df: pd.DataFrame,
         strategy_config: Dict[str, Any],
     ) -> float:
-        """Run Monte Carlo via bootstrapping of the strategy's actual trade returns.
+        """Test whether the strategy's mean trade return is significantly positive.
 
-        Tests the null hypothesis: "the strategy's returns are indistinguishable
-        from random sampling of the same distribution."
+        Null hypothesis: the strategy has no edge — each trade was equally
+        likely to win or lose by the same amount.
 
         Method:
         1. Run the strategy once on the full dataset to get actual trade returns.
-        2. Bootstrap-resample those trade returns 1000 times.
-        3. For each resample, compute cumulative return.
-        4. p-value = fraction of simulations that beat zero return (under random ordering).
-        5. Low p-value (<0.05) means the strategy's ORDERING matters — not just the magnitude.
+        2. 1000 times, randomly flip the sign of each trade return.
+        3. p-value = share of sign-flipped runs whose mean is >= the actual mean.
+        4. One-sided: losing strategies get a high p-value and fail the gate.
 
         Args:
             df: Full OHLCV DataFrame.
@@ -479,30 +479,26 @@ class BacktestEngineerAgent(BaseAgent):
 
             trade_returns = np.array([t["return"] for t in actual_trades])
             actual_cumulative = float(np.prod(1 + trade_returns) - 1)
+            actual_mean = float(np.mean(trade_returns))
 
-            # Step 2: Bootstrap the strategy returns (resample trade order)
+            # Step 2: Sign-flip permutation test (one-sided).
+            # H0: the strategy has no edge, so each trade return is equally
+            # likely to have been a loss of the same size. Randomly flipping
+            # signs builds that null distribution of the mean trade return.
             rng = np.random.default_rng(seed=42)
-            beat_count = 0
-
+            at_least_as_good = 0
             for _ in range(MONTE_CARLO_RUNS):
-                # Resample trade returns with replacement (same trades, random order)
-                resampled = rng.choice(trade_returns, size=len(trade_returns), replace=True)
-                sim_cumulative = float(np.prod(1 + resampled) - 1)
-                if sim_cumulative > 0:
-                    beat_count += 1
+                signs = rng.choice((-1.0, 1.0), size=len(trade_returns))
+                if float(np.mean(trade_returns * signs)) >= actual_mean:
+                    at_least_as_good += 1
 
-            # Fraction of simulations that produced positive returns
-            fraction_positive = beat_count / MONTE_CARLO_RUNS
-
-            # Under H0 (random order), expect ~50% positive simulations.
-            # One-tailed test: is strategy significantly better than random ordering?
-            # p-value = probability that a truly random strategy has this many positive runs
-            z = (fraction_positive - 0.5) / math.sqrt(0.25 / MONTE_CARLO_RUNS)
-            p_value = max(0.001, 1.0 - self._normal_cdf(abs(z)))
+            # Losing strategies (actual_mean <= 0) get p >= ~0.5 and fail the gate.
+            p_value = (at_least_as_good + 1) / (MONTE_CARLO_RUNS + 1)
 
             self.log_decision(
-                f"Monte Carlo: {beat_count}/{MONTE_CARLO_RUNS} positive simulations | "
-                f"actual_cumulative={actual_cumulative:.4f} | p-value={p_value:.4f}"
+                f"Monte Carlo sign-flip: {at_least_as_good}/{MONTE_CARLO_RUNS} null runs >= actual | "
+                f"mean_trade={actual_mean:.5f} actual_cumulative={actual_cumulative:.4f} | "
+                f"p-value={p_value:.4f}"
             )
 
             return float(p_value)
@@ -556,7 +552,7 @@ class BacktestEngineerAgent(BaseAgent):
         # Profit factor
         gross_profit = sum(wins)
         gross_loss = abs(sum(losses))
-        profit_factor = gross_profit / gross_loss if gross_loss > 0 else (2.0 if gross_profit > 0 else 0.0)
+        profit_factor = gross_profit / gross_loss if gross_loss > 0 else (NO_LOSS_PROFIT_FACTOR if gross_profit > 0 else 0.0)
 
         return (
             round(total_return, 4),
