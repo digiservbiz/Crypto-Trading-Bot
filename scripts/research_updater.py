@@ -161,11 +161,35 @@ def _merge_into_cache(cache_path: Path, new_cards: list[dict]) -> dict:
     }
 
 
+def _get_openai_key(config: dict) -> str | None:
+    """Return OpenAI key from config or environment; None if not set."""
+    import os
+    key = (
+        config.get('quantmind', {}).get('openai_api_key', '')
+        or os.environ.get('OPENAI_API_KEY', '')
+    )
+    return key.strip() or None
+
+
 async def run(config: dict, max_papers: int, days_back: int) -> None:
     qm_cfg = config.get('quantmind', {})
     cache_path = Path(qm_cfg.get('cache_path', 'data/research_cache.json'))
     concurrency = qm_cfg.get('ingestion_concurrency', 3)
     cache_path.parent.mkdir(parents=True, exist_ok=True)
+
+    # OpenAI key is required by quant-mind — skip gracefully if not configured
+    openai_key = _get_openai_key(config)
+    if not openai_key:
+        logger.warning(
+            "OpenAI API key not set — skipping research ingestion.\n"
+            "  Set it in config.yaml under quantmind.openai_api_key\n"
+            "  or export OPENAI_API_KEY=sk-... before running.\n"
+            "  The bot will run normally using the existing cache (or neutral fallback)."
+        )
+        return
+
+    import os
+    os.environ.setdefault('OPENAI_API_KEY', openai_key)
 
     logger.info(f"Searching arXiv (last {days_back} days, up to {max_papers} results/query)…")
     arxiv_ids = _search_arxiv(CRYPTO_QUERIES, max_results=max_papers, days_back=days_back)
@@ -198,8 +222,12 @@ def main() -> None:
                         help='Only ingest papers published within N days (default: 7)')
     args = parser.parse_args()
 
-    with open(args.config) as f:
-        config = yaml.safe_load(f)
+    try:
+        with open(args.config) as f:
+            config = yaml.safe_load(f)
+    except FileNotFoundError:
+        logger.error("Config file not found: %s", args.config)
+        sys.exit(1)
 
     asyncio.run(run(config, args.max_papers, args.days_back))
 
