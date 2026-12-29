@@ -13,6 +13,8 @@ import torch
 import joblib
 import numpy as np
 
+from scripts.quantmind_client import QuantMindClient
+
 logger = logging.getLogger(__name__)
 
 
@@ -37,6 +39,7 @@ class AIEngine:
         self.config = config
         self.models_dir = config["inference"]["models_dir"]
         self.sequential_models: Dict[str, Dict[str, Any]] = {}
+        self._qm = QuantMindClient(config)
 
         # Load auxiliary models with graceful degradation
         self.garch = self._try_load_joblib(
@@ -121,6 +124,13 @@ class AIEngine:
         else:
             volatility_type = "model"
 
+        # Override model architecture based on research if quant-mind cache is populated
+        original_model_type = self.config["models"]["model_type"]
+        research_model = self._qm.get_recommended_model(volatility, symbol)
+        self.config["models"]["model_type"] = research_model
+        if research_model != original_model_type:
+            logger.info("Research override: using %s model for %s (was %s)", research_model, symbol, original_model_type)
+
         # Load model lazily if needed
         if symbol not in self.sequential_models:
             self.sequential_models[symbol] = {}
@@ -154,10 +164,13 @@ class AIEngine:
         else:
             is_anomaly = np.array([1])  # 1 = normal (IsolationForest convention)
 
+        self.config["models"]["model_type"] = original_model_type  # restore
+
         return {
             "direction": direction,
             "volatility": volatility,
             "is_anomaly": is_anomaly == -1,  # -1 = anomaly in IsolationForest
+            "model_used": research_model,
         }
 
     def _heuristic_direction(self, data_tensor: torch.Tensor) -> bool:

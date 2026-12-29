@@ -27,6 +27,7 @@ import yaml
 
 from scripts.agents.backtest_engineer import BacktestEngineerAgent
 from scripts.agents.base_agent import SignedBacktestArtifact
+from scripts.quantmind_client import QuantMindClient
 
 
 logging.basicConfig(
@@ -315,6 +316,22 @@ Examples:
         logger.info("No symbol specified — using first configured: %s", symbol)
     else:
         symbol = args.symbol
+
+    # Research alignment check before running backtest
+    qm = QuantMindClient(config)
+    params = {
+        "strategy": args.strategy,
+        "lookback": args.lookback,
+        "symbol": symbol,
+    }
+    validation = qm.validate_strategy(params)
+    score = validation.get("alignment_score", 0.0)
+    notes = validation.get("notes", [])
+    if notes or score > 0:
+        print(f"\n[QuantMind] Research alignment score: {score:.2f}")
+        for note in notes:
+            print(f"  • {note}")
+        print()
 
     # Run backtest
     artifact = run_backtest(
