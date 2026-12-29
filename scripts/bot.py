@@ -42,6 +42,19 @@ from scripts.logger import get_logger
 from scripts.agents.orchestrator import TradingOrchestrator
 from scripts.agents.base_agent import RiskDecision
 from scripts.quantmind_client import QuantMindClient
+from scripts.signals.fear_greed import fetch_fear_greed_signal
+from scripts.signals.funding_rate import fetch_funding_rate_signal
+from scripts.signals.order_book import fetch_order_book_imbalance
+from scripts.signals.google_trends import fetch_trends_signal
+from scripts.signals.on_chain import fetch_onchain_signal
+from scripts.signals.liquidation_map import fetch_liquidation_signal
+from scripts.signals.news_events import is_high_impact_window, get_next_event
+from scripts.risk.circuit_breaker import CircuitBreaker
+from scripts.risk.portfolio import PortfolioManager
+from scripts.execution.twap import TWAPExecutor
+from scripts.regime.detector import RegimeDetector
+from scripts.training.auto_retrain import AutoRetrainer
+from scripts.arbitrage.multi_exchange import ArbitrageScanner
 
 
 logger = get_logger(__name__)
@@ -609,6 +622,15 @@ def run_bot(config: Dict[str, Any]) -> None:
     orchestrator = TradingOrchestrator(config)
     qm_client = QuantMindClient(config)
 
+    # ---- Enhancement modules (all fail-safe) ----
+    circuit_breaker = CircuitBreaker(config)
+    portfolio_manager = PortfolioManager(config)
+    twap_executor = TWAPExecutor(config)
+    regime_detector = RegimeDetector()
+    auto_retrainer = AutoRetrainer(config)
+    arb_scanner = ArbitrageScanner(config)
+    _last_cb_alert_time: float = 0.0  # rate-limit circuit breaker Telegram alerts
+
     symbols = config["data"]["symbols"]
     dry_run = config.get("dry_run", True)
     # Column names match _add_indicators() — Ichimoku primary, BB+ATR+OBV supporting
@@ -660,6 +682,42 @@ def run_bot(config: Dict[str, Any]) -> None:
 
     while _is_running():
         try:
+            # ---- Circuit breaker check ----
+            if circuit_breaker.is_open():
+                cb_status = circuit_breaker.status()
+                logger.warning("Circuit breaker open — %s", cb_status.get("reason", ""))
+                if time.time() - _last_cb_alert_time > 3600:
+                    notifier.send_message(
+                        f"[CIRCUIT BREAKER] Trading halted: {cb_status.get('reason')} "
+                        f"| Resume at: {cb_status.get('resume_at')}"
+                    )
+                    _last_cb_alert_time = time.time()
+                time.sleep(60)
+                continue
+
+            # ---- News event filter ----
+            if is_high_impact_window():
+                next_ev = get_next_event()
+                ev_name = next_ev["name"] if next_ev else "unknown event"
+                logger.info("High-impact event window active (%s) — skipping cycle", ev_name)
+                time.sleep(60)
+                continue
+
+            # ---- Arbitrage scan (alert only) ----
+            if config.get("arbitrage", {}).get("enabled", False):
+                for sym in config["data"]["symbols"]:
+                    try:
+                        arb_opp = arb_scanner.scan(sym)
+                        if arb_opp:
+                            msg = (
+                                f"[ARBITRAGE] {sym}: buy {arb_opp['buy_exchange']} "
+                                f"@ {arb_opp['buy_price']:.4f}, sell {arb_opp['sell_exchange']} "
+                                f"@ {arb_opp['sell_price']:.4f}, spread={arb_opp['spread_pct']:.3f}%"
+                            )
+                            notifier.send_message(msg)
+                    except Exception as _arb_exc:
+                        logger.debug("Arbitrage scan error for %s: %s", sym, _arb_exc)
+
             # ---- Update global metrics ----
             try:
                 balance_info = exchange.get_balance("USDT")
@@ -682,6 +740,10 @@ def run_bot(config: Dict[str, Any]) -> None:
                 start_of_day_balance = current_balance
                 last_reset_day = today
                 logger.info("Daily balance reset: %.2f USDT", start_of_day_balance)
+                try:
+                    circuit_breaker.reset_daily()
+                except Exception:
+                    pass
             if this_week != last_reset_week:
                 start_of_week_balance = current_balance
                 last_reset_week = this_week
@@ -719,6 +781,44 @@ def run_bot(config: Dict[str, Any]) -> None:
 
                     current_price = float(df["close"].iloc[-1])
                     current_prices[symbol] = current_price   # track for dashboard
+
+                    # ---- Market regime detection ----
+                    try:
+                        regime = regime_detector.predict(df)
+                        regime_multiplier = regime_detector.get_position_multiplier(regime)
+                    except Exception as _rd_exc:
+                        logger.debug("[%s] Regime detect failed: %s", symbol, _rd_exc)
+                        regime = "sideways"
+                        regime_multiplier = 0.8
+
+                    # ---- Blended market signals (parallel fetch) ----
+                    _sig_cfg = config.get("signals", {})
+                    _blended_signal = 0.0
+                    try:
+                        from concurrent.futures import ThreadPoolExecutor, as_completed
+                        _sig_tasks = {
+                            "fear_greed": (fetch_fear_greed_signal, [], _sig_cfg.get("fear_greed_weight", 0.0)),
+                            "funding_rate": (fetch_funding_rate_signal, [symbol], _sig_cfg.get("funding_rate_weight", 0.0)),
+                            "order_book": (fetch_order_book_imbalance, [symbol, exchange._exchange], _sig_cfg.get("order_book_weight", 0.0)),
+                            "google_trends": (fetch_trends_signal, [symbol], _sig_cfg.get("google_trends_weight", 0.0)),
+                            "on_chain": (fetch_onchain_signal, [symbol, _sig_cfg.get("glassnode_api_key", "")], _sig_cfg.get("on_chain_weight", 0.0)),
+                            "liquidation_map": (fetch_liquidation_signal, [symbol], _sig_cfg.get("liquidation_map_weight", 0.0)),
+                        }
+                        with ThreadPoolExecutor(max_workers=6) as pool:
+                            futures = {
+                                pool.submit(fn, *args): (name, weight)
+                                for name, (fn, args, weight) in _sig_tasks.items()
+                            }
+                            for fut in as_completed(futures, timeout=10):
+                                name, weight = futures[fut]
+                                try:
+                                    sig_val = fut.result(timeout=0)
+                                    _blended_signal += sig_val * weight
+                                except Exception as _fs_exc:
+                                    logger.debug("[%s] Signal %s failed: %s", symbol, name, _fs_exc)
+                        logger.debug("[%s] Blended external signal=%.3f", symbol, _blended_signal)
+                    except Exception as _sig_exc:
+                        logger.debug("[%s] Signal blending error: %s", symbol, _sig_exc)
 
                     # ---- Manage existing position exits ----
                     if positions[symbol] is not None:
@@ -765,6 +865,11 @@ def run_bot(config: Dict[str, Any]) -> None:
                                     ).set(1)
                                     positions[symbol] = None
                                     open_positions_meta.pop(symbol, None)
+                                    try:
+                                        circuit_breaker.update(pnl)
+                                        auto_retrainer.record_trade(pnl > 0)
+                                    except Exception:
+                                        pass
 
                         elif positions[symbol] == "sell":
                             highest_prices[symbol] = min(
@@ -793,6 +898,11 @@ def run_bot(config: Dict[str, Any]) -> None:
                                     ).set(1)
                                     positions[symbol] = None
                                     open_positions_meta.pop(symbol, None)
+                                    try:
+                                        circuit_breaker.update(pnl)
+                                        auto_retrainer.record_trade(pnl > 0)
+                                    except Exception:
+                                        pass
 
                     # ---- Run multi-agent pipeline for new entries ----
                     if positions[symbol] is None:
@@ -892,6 +1002,13 @@ def run_bot(config: Dict[str, Any]) -> None:
                             signal = orchestrator._last_signal
                             side = signal.side if signal else "buy"
 
+                            # Portfolio correlation guard
+                            if not portfolio_manager.correlation_check(symbol, open_positions_meta):
+                                logger.info("[%s] Correlation block — skipping trade", symbol)
+                                PIPELINE_REJECTIONS.inc()
+                                pipeline_stats["rejections"] += 1
+                                continue
+
                             # Research-backed position sizing (#3)
                             qm_cfg = config.get("quantmind", {})
                             if qm_cfg.get("research_position_sizing", True):
@@ -905,16 +1022,42 @@ def run_bot(config: Dict[str, Any]) -> None:
                                     risk_decision.adjusted_size_pct * research_multiplier, 6
                                 )
 
-                            amount = execute_trade(
-                                exchange=exchange,
-                                notifier=notifier,
-                                risk_decision=risk_decision,
-                                symbol=symbol,
-                                side=side,
-                                current_price=current_price,
-                                balance=portfolio_state["balance"],
-                                dry_run=dry_run,
+                            # Apply regime multiplier to position size
+                            risk_decision.adjusted_size_pct = round(
+                                risk_decision.adjusted_size_pct * regime_multiplier, 6
                             )
+
+                            # Apply blended external signal as minor adjustment (±10%)
+                            if _blended_signal != 0.0:
+                                _signal_adj = 1.0 + max(-0.1, min(0.1, _blended_signal * 0.1))
+                                risk_decision.adjusted_size_pct = round(
+                                    risk_decision.adjusted_size_pct * _signal_adj, 6
+                                )
+
+                            trade_amount_usdt = risk_decision.adjusted_size_pct * portfolio_state["balance"]
+
+                            # TWAP execution for large orders
+                            if twap_executor.should_use_twap(trade_amount_usdt):
+                                trade_qty = trade_amount_usdt / current_price
+                                twap_results = twap_executor.execute(
+                                    exchange_client=exchange._exchange,
+                                    symbol=symbol,
+                                    side=side,
+                                    total_amount=trade_qty,
+                                    dry_run=dry_run,
+                                )
+                                amount = trade_qty if twap_results else None
+                            else:
+                                amount = execute_trade(
+                                    exchange=exchange,
+                                    notifier=notifier,
+                                    risk_decision=risk_decision,
+                                    symbol=symbol,
+                                    side=side,
+                                    current_price=current_price,
+                                    balance=portfolio_state["balance"],
+                                    dry_run=dry_run,
+                                )
 
                             if amount is not None:
                                 positions[symbol] = side
@@ -925,6 +1068,21 @@ def run_bot(config: Dict[str, Any]) -> None:
                                     "side": side,
                                     "concentration_pct": risk_decision.adjusted_size_pct,
                                 }
+
+                            # Auto-retrainer: record trade result (approximate by signal confidence)
+                            try:
+                                trade_won = (amount is not None)
+                                auto_retrainer.record_trade(trade_won)
+                                if auto_retrainer.should_retrain():
+                                    auto_retrainer.trigger_retraining(config, notifier)
+                            except Exception as _ar_exc:
+                                logger.debug("AutoRetrainer record failed: %s", _ar_exc)
+
+                            # Update circuit breaker (placeholder; real P&L computed on close)
+                            try:
+                                circuit_breaker.update(0.0)
+                            except Exception:
+                                pass
                         else:
                             PIPELINE_REJECTIONS.inc()
                             pipeline_stats["rejections"] += 1

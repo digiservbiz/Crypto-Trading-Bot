@@ -83,3 +83,34 @@ quantmind:
   # OpenAI API key used by quant-mind paper_flow
   # Leave blank — set OPENAI_API_KEY env var instead
   openai_api_key: ''
+
+signals:
+  fear_greed_weight: 0.1
+  funding_rate_weight: 0.1
+  order_book_weight: 0.1
+  google_trends_weight: 0.05
+  on_chain_weight: 0.05
+  liquidation_map_weight: 0.05
+  glassnode_api_key: ''
+
+risk:
+  max_daily_loss_pct: 3.0
+  max_drawdown_pct: 10.0
+  cooldown_hours: 4
+  correlation_block: true
+  max_total_exposure_pct: 60.0
+
+execution:
+  twap_enabled: false
+  twap_min_size_usdt: 1000
+  twap_slices: 5
+  twap_interval_seconds: 60
+
+arbitrage:
+  enabled: false
+  exchanges: []
+  min_spread_pct: 0.3
+
+training:
+  auto_retrain_window: 50
+  auto_retrain_threshold: 0.45
