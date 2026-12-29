@@ -57,12 +57,17 @@ class CryptoDataModule(pl.LightningDataModule):
         self.symbol = symbol
 
     def prepare_data(self):
-        # In a real-world scenario, you would have separate data files for each symbol.
-        # For example: f"data/{self.symbol.replace('/','_')}.csv"
-        # For now, we use the single sample data file for demonstration.
-        data_path = self.config['data']['sample_data_path']
+        # Prefer a per-symbol CSV produced by download_data.py; fall back to sample.
+        symbol_filename = self.symbol.replace("/", "_") + ".csv"
+        symbol_path = os.path.join("data", symbol_filename)
+        if os.path.exists(symbol_path):
+            data_path = symbol_path
+        else:
+            data_path = self.config['data']['sample_data_path']
         if not os.path.exists(data_path):
-            raise FileNotFoundError(f"Data file not found at {data_path}. Please ensure you have data for training.")
+            raise FileNotFoundError(
+                f"No data found for {self.symbol}. Run: python -m scripts.download_data"
+            )
 
         df = pd.read_csv(data_path)
 
