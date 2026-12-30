@@ -1,5 +1,68 @@
 # Crypto Trading Bot — ruflo Multi-Agent Configuration
 
+---
+
+## SESSION PROGRESS (last updated 2026-12-30)
+
+### GitHub
+- Repo: `https://github.com/digiservbiz/Crypto-Trading-Bot`
+- Dev branch: `claude/quant-mind-repo-9DuaM`
+
+### What Has Been Built & Merged to Master
+- PR #8 — quant-mind integration (backtest validation + AI engine model selection)
+- PR #9 — Binance data download script (`scripts/download_data.py`) + training wired to per-symbol CSVs
+- PR #10 — OpenAI key made optional (bot runs without it)
+- PR #11 — 14 trading enhancements (see below)
+
+### 14 New Modules (all off by default — toggle in config.yaml)
+- `scripts/signals/` — Fear & Greed, Funding Rate, Order Book, Google Trends, On-Chain, News Events, Liquidation Map
+- `scripts/risk/` — CircuitBreaker (daily loss + drawdown guard), PortfolioManager (Kelly + BTC/ETH correlation)
+- `scripts/execution/` — TWAPExecutor (large order splitting)
+- `scripts/regime/` — RegimeDetector (GaussianMixture bull/bear/sideways)
+- `scripts/training/` — AutoRetrainer (win rate monitor), RLAgent (PPO via stable-baselines3)
+- `scripts/arbitrage/` — ArbitrageScanner (cross-exchange spread alerts)
+
+### User Setup Status
+- [ ] Telegram bot token — user revoked old token, needs new one from @BotFather
+- [ ] Telegram chat ID — get from @userinfobot
+- [ ] Binance testnet keys — get from testnet.binance.vision
+- [ ] VPS — user is looking for one (recommended: Hetzner CX22, Ubuntu 22.04)
+- [ ] Data downloaded — run `python -m scripts.download_data`
+- [ ] Models trained — run `python scripts/train.py garch/anomaly/sequential`
+
+### Next Steps for the User (in order)
+1. Get new Telegram token from @BotFather → put in config.yaml
+2. Get Telegram chat ID from @userinfobot → put in config.yaml
+3. Create Binance testnet keys at testnet.binance.vision → put in config.yaml
+4. Set up VPS (clone repo, pip install -r requirements.txt)
+5. Download data: `python -m scripts.download_data`
+6. Train models in order: garch → anomaly → sequential
+7. Run backtest to verify: `python scripts/backtest.py --symbol BTC/USDT`
+8. Start: `docker-compose up -d`
+9. Observe testnet for 1-2 weeks, then switch to real Binance keys
+
+### Safe Config to Start With
+```yaml
+exchange:
+  api_key: ''        # Binance testnet key
+  api_secret: ''     # Binance testnet secret
+  testnet: true      # NEVER change to false until ready for real money
+
+telegram:
+  token: ''          # From @BotFather
+  chat_id: ''        # From @userinfobot
+
+risk:
+  max_daily_loss_pct: 3.0    # Enable circuit breaker immediately
+  max_drawdown_pct: 10.0
+
+signals:
+  fear_greed_weight: 0.1     # Free signal, no key needed
+  funding_rate_weight: 0.1   # Free signal, Binance public API
+```
+
+---
+
 This project is a production-grade AI-powered crypto trading bot built on the **ruflo** multi-agent orchestration framework. It implements a strict pipeline of specialized agents that collaborate via typed message passing, with hard-coded circuit breakers to prevent catastrophic loss.
 
 ---
