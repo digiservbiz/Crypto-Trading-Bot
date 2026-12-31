@@ -6,7 +6,6 @@ order-state integrity, dry-run resolution, and persisted trading state.
 
 import sys
 import types
-from datetime import datetime, timezone
 from unittest.mock import MagicMock
 
 import ccxt
@@ -275,16 +274,16 @@ class TestCircuitBreakers:
 # ---------------------------------------------------------------------------
 
 class TestTradingState:
-    def test_positions_and_baselines_survive_restart(self, tmp_path):
+    # The equity peak and day/week baselines moved to the CircuitBreaker;
+    # their restart/rollover tests live in tests/test_circuit_breaker.py.
+    def test_positions_survive_restart(self, tmp_path):
         path = str(tmp_path / "state.json")
         s = TradingState(path)
-        s.update_baselines(10_000.0)
         s.open_position("BTC/USDT", "buy", 0.1, 60_000.0, "sig1", "ctb1")
+        s.update_extreme("BTC/USDT", 61_000.0)
         restored = TradingState(path)
         assert restored.positions["BTC/USDT"]["amount"] == 0.1
-        pnl = restored.update_baselines(8_400.0)
-        assert restored.data["peak_equity"] == 10_000.0
-        assert pnl["daily_pnl_pct"] == pytest.approx(-0.16)
+        assert restored.positions["BTC/USDT"]["extreme_price"] == 61_000.0
 
     def test_corrupt_state_refuses_to_load(self, tmp_path):
         path = tmp_path / "state.json"
@@ -292,12 +291,18 @@ class TestTradingState:
         with pytest.raises(TradingStateError):
             TradingState(str(path))
 
-    def test_day_rollover_resets_daily_baseline_only(self, tmp_path):
+    def test_malformed_position_refuses_to_load(self, tmp_path):
+        path = tmp_path / "state.json"
+        path.write_text('{"positions": {"BTC/USDT": {"side": "buy", "amount": "lots"}}}')
+        with pytest.raises(TradingStateError):
+            TradingState(str(path))
+
+    def test_paper_equity_refuses_stale_price(self, tmp_path):
         s = TradingState(str(tmp_path / "state.json"))
-        s.update_baselines(10_000.0, now=datetime(2026, 10, 14, 23, 0, tzinfo=timezone.utc))
-        pnl = s.update_baselines(9_500.0, now=datetime(2026, 10, 15, 0, 5, tzinfo=timezone.utc))
-        assert pnl["daily_pnl_pct"] == 0.0
-        assert pnl["weekly_pnl_pct"] == pytest.approx(-0.05)
+        s.init_paper_cash(10_000.0)
+        s.open_position("BTC/USDT", "buy", 1.0, 100.0, "sig", None)
+        with pytest.raises(ValueError):
+            s.paper_equity({})
 
     def test_paper_equity_unchanged_by_opening_position(self, tmp_path):
         s = TradingState(str(tmp_path / "state.json"))
