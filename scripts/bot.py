@@ -15,13 +15,17 @@ Architecture:
     - Agent pipeline for all trading decisions
 """
 
+import itertools
 import time
 import logging
 import json
+import math
 import os
 import signal
 import sys
-from typing import Dict, Optional, Any
+import threading
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from typing import Any, Callable, Dict, Optional, Tuple
 
 import numpy as np
 import pandas as pd
@@ -36,12 +40,16 @@ except ImportError:
     torch = None  # type: ignore
 
 from scripts.inference.ai_engine import AIEngine
-from scripts.exchange import Exchange
+from scripts.exchange import (
+    Exchange, ExchangeDataError, OrderRejectedError, OrderStatusUnknownError,
+    new_client_order_id,
+)
 from scripts.notifier import Notifier
 from scripts.logger import get_logger
 from scripts.agents.orchestrator import TradingOrchestrator
-from scripts.agents.base_agent import RiskDecision
+from scripts.agents.base_agent import RiskDecision, SignalProposal
 from scripts.quantmind_client import QuantMindClient
+from scripts.trading_state import TradingState, TradingStatePersistError
 from scripts.signals.fear_greed import fetch_fear_greed_signal
 from scripts.signals.funding_rate import fetch_funding_rate_signal
 from scripts.signals.order_book import fetch_order_book_imbalance
@@ -51,7 +59,7 @@ from scripts.signals.liquidation_map import fetch_liquidation_signal
 from scripts.signals.news_events import is_high_impact_window, get_next_event
 from scripts.risk.circuit_breaker import CircuitBreaker
 from scripts.risk.portfolio import PortfolioManager
-from scripts.execution.twap import TWAPExecutor
+from scripts.execution.twap import TWAPExecutor, TWAPOutcomeUnknownError
 from scripts.regime.detector import RegimeDetector
 from scripts.training.auto_retrain import AutoRetrainer
 from scripts.arbitrage.multi_exchange import ArbitrageScanner
@@ -84,6 +92,14 @@ REGIME_CODES = {
 
 # ---- Autonomous operation control ----
 BOT_STOP_FILE = "data/state/bot.stop"
+BOT_LOCK_FILE = "data/state/bot.lock"
+TRADING_STATE_PATH = "data/state/trading-state.json"
+QUOTE_CURRENCY = "USDT"
+DEFAULT_PAPER_BALANCE = 10_000.0
+# Ichimoku's 52-bar span plus its 26-bar shift drop ~78 rows, and the ATR
+# ratio needs 90 more; 200 candles leave enough rows after dropna.
+MIN_CANDLES = 200
+CORRELATION_WINDOW = 100
 _stop_requested: bool = False   # set True by SIGTERM / SIGINT
 
 
@@ -104,6 +120,17 @@ def _is_running() -> bool:
     if _stop_requested:
         return False
     return not os.path.exists(BOT_STOP_FILE)
+
+
+def _atomic_write_json(path: str, data: Any, **kwargs: Any) -> None:
+    """Write JSON so a concurrent reader (the dashboard) never sees a partial file."""
+    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+    tmp = f"{path}.{os.getpid()}.tmp"
+    with open(tmp, "w") as f:
+        json.dump(data, f, **kwargs)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, path)
 
 
 def _ichimoku_midprice(high: pd.Series, low: pd.Series, period: int) -> pd.Series:
@@ -196,7 +223,6 @@ def _write_chart_data(symbol: str, df: pd.DataFrame, n_candles: int = 200) -> No
             chunk["timestamp"] = [int(datetime.now(timezone.utc).timestamp()) - (len(chunk) - i) * 300
                                    for i in range(len(chunk))]
 
-        os.makedirs(os.path.dirname(CHART_DATA_PATH), exist_ok=True)
         existing: dict = {}
         if os.path.exists(CHART_DATA_PATH):
             try:
@@ -208,8 +234,7 @@ def _write_chart_data(symbol: str, df: pd.DataFrame, n_candles: int = 200) -> No
         existing[symbol] = chunk.to_dict(orient="list")
         existing["_updated_at"] = datetime.now(timezone.utc).isoformat()
 
-        with open(CHART_DATA_PATH, "w") as f:
-            json.dump(existing, f)
+        _atomic_write_json(CHART_DATA_PATH, existing)
     except Exception as exc:
         logger.debug("Chart data write failed: %s", exc)
 
@@ -259,11 +284,10 @@ def _write_bot_state(
     if len(_pnl_history) > 500:
         _pnl_history = _pnl_history[-500:]
 
-    # Infer circuit breaker states from risk_state
-    daily_loss = risk_state.get("daily_loss_pct", 0.0)
-    weekly_loss = risk_state.get("weekly_loss_pct", 0.0)
-    drawdown = risk_state.get("current_drawdown_pct", 0.0)
-    max_corr = risk_state.get("max_pairwise_correlation", 0.0)
+    # Circuit breaker flags come from the CircuitBreaker's persisted latches
+    # (never re-derived from thresholds here).
+    cb = risk_state.get("circuit_breaker") or {}
+    max_corr = float(risk_state.get("max_pairwise_correlation", 0.0) or 0.0)
 
     state = {
         "running": running,
@@ -276,11 +300,15 @@ def _write_bot_state(
         "regimes": regimes,
         "pipeline": pipeline_stats,
         "circuit_breakers": {
-            "daily_loss_halt": abs(daily_loss) >= 0.03,
-            "weekly_reduction": abs(weekly_loss) >= 0.05,
-            "max_drawdown_halt": drawdown >= 0.15,
+            "daily_loss_halt": bool(cb.get("daily_loss_halt")),
+            "weekly_reduction": bool(cb.get("weekly_reduction")),
+            "max_drawdown_halt": bool(cb.get("max_drawdown_halt")),
+            "state_unreadable": bool(cb.get("state_unreadable") or risk_state.get("state_unreadable")),
+            "halt_reason": cb.get("reason", ""),
+            "resume_at": cb.get("resume_at"),
+            "current_drawdown_pct": cb.get("drawdown_pct", 0.0),
             "correlation_spike": max_corr > 0.85,
-            "vix_spike": False,          # Updated via atr_ratio in risk analyst
+            "vix_spike": False,          # Evaluated per signal in the risk analyst
             "concentration_limit": False,
         },
         "last_risk_metrics": last_risk_metrics,
@@ -290,9 +318,7 @@ def _write_bot_state(
     }
 
     try:
-        os.makedirs(os.path.dirname(BOT_STATE_PATH), exist_ok=True)
-        with open(BOT_STATE_PATH, "w") as f:
-            json.dump(state, f, indent=2, default=str)
+        _atomic_write_json(BOT_STATE_PATH, state, indent=2, default=str)
     except Exception as exc:
         logger.debug("Could not write bot state: %s", exc)
 
@@ -400,138 +426,190 @@ def compute_sentiment_score(symbol: str, config: Dict[str, Any]) -> float:
     return float(sum(weighted_sentiments) / len(weighted_sentiments)) if weighted_sentiments else 0.0
 
 
-def build_portfolio_state(
-    exchange: Exchange,
-    initial_balance: float,
-    start_of_day_balance: float,
-    start_of_week_balance: float,
-    portfolio_peak: float,
-    open_positions: Dict[str, Any],
-    df: pd.DataFrame,
-) -> Dict[str, Any]:
-    """Build the portfolio state dict for risk evaluation.
 
-    Args:
-        exchange: Exchange wrapper instance.
-        initial_balance: Balance at bot start.
-        start_of_day_balance: Balance at UTC midnight today.
-        start_of_week_balance: Balance at start of this week.
-        portfolio_peak: All-time peak portfolio balance.
-        open_positions: Dict of open position metadata.
-        df: Current OHLCV DataFrame for ATR ratio.
+# ---------------------------------------------------------------------------
+# Broker gate — the ONLY path to an entry order
+# ---------------------------------------------------------------------------
 
-    Returns:
-        Portfolio state dict expected by RiskAnalystAgent.evaluate().
+class TradeBlockedError(RuntimeError):
+    """execute_trade refused to send an order because an invariant failed."""
+
+
+def verify_trade_authorization(
+    risk_decision: Optional[RiskDecision],
+    signal: Optional[SignalProposal],
+    symbol: str,
+) -> str:
+    """Enforce the CLAUDE.md broker invariant. Returns the side to trade.
+
+    Requires an approved RiskDecision with no circuit breaker, whose signal_id
+    matches the SignalProposal being executed, for the same symbol.
+
+    Raises:
+        TradeBlockedError: if any condition fails.
     """
-    try:
-        balance_info = exchange.get_balance("USDT")
-        current_balance = float(balance_info.get("free", 0.0))
-    except Exception:
-        current_balance = initial_balance
+    if risk_decision is None or not risk_decision.is_approved():
+        raise TradeBlockedError("no approved RiskDecision")
+    if risk_decision.circuit_breaker_triggered:
+        raise TradeBlockedError("circuit breaker triggered")
+    if signal is None:
+        raise TradeBlockedError("no SignalProposal for the approved decision")
+    if signal.signal_id != risk_decision.signal_id:
+        raise TradeBlockedError(
+            f"signal_id mismatch: decision={risk_decision.signal_id} signal={signal.signal_id}"
+        )
+    if signal.symbol != symbol:
+        raise TradeBlockedError(f"symbol mismatch: signal={signal.symbol} loop={symbol}")
+    if signal.side not in ("buy", "sell"):
+        raise TradeBlockedError(f"invalid side {signal.side!r}")
+    size = risk_decision.adjusted_size_pct
+    if not isinstance(size, (int, float)) or not math.isfinite(size) or not 0 < size <= 1:
+        raise TradeBlockedError(f"approved size {size!r} is not in (0, 1]")
+    return signal.side
 
-    daily_pnl_pct = (
-        (current_balance - start_of_day_balance) / start_of_day_balance
-        if start_of_day_balance > 0 else 0.0
-    )
-    weekly_pnl_pct = (
-        (current_balance - start_of_week_balance) / start_of_week_balance
-        if start_of_week_balance > 0 else 0.0
-    )
 
-    # Compute ATR ratio for volatility spike detection
-    atr_ratio = 1.0
-    if df is not None and len(df) >= 20 and "ATRr_14" in df.columns:
-        recent_atr = float(df["ATRr_14"].iloc[-1])
-        avg_atr = float(df["ATRr_14"].rolling(90).mean().iloc[-1])
-        if avg_atr > 0:
-            atr_ratio = recent_atr / avg_atr
+def combine_size_multipliers(*factors: float) -> float:
+    """Product of post-approval size factors, each clamped to [0, 1].
 
-    peak = max(portfolio_peak, current_balance)
+    Research sizing, the regime multiplier and the blended external signal
+    may only SHRINK a size the risk analyst approved — never grow it. A
+    non-finite factor counts as 0 (no trade).
+    """
+    result = 1.0
+    for factor in factors:
+        try:
+            value = float(factor)
+        except (TypeError, ValueError):
+            return 0.0
+        if not math.isfinite(value):
+            return 0.0
+        result *= min(max(value, 0.0), 1.0)
+    return result
 
-    return {
-        "balance": current_balance,
-        "daily_pnl_pct": daily_pnl_pct,
-        "weekly_pnl_pct": weekly_pnl_pct,
-        "portfolio_peak": peak,
-        "open_positions": open_positions,
-        "atr_ratio": atr_ratio,
-    }
+
+def _confirmed_fill(order: Dict[str, Any], requested: float, fallback_price: float,
+                    client_order_id: str, what: str) -> Tuple[float, float]:
+    """(filled, price) of an accepted order; an unconfirmed fill is an unknown outcome."""
+    filled = order.get("filled")
+    if filled is None:
+        if order.get("status") != "closed":
+            raise OrderStatusUnknownError(
+                f"{what}: status {order.get('status')!r} with no filled amount", client_order_id)
+        filled = requested
+    filled = float(filled)
+    if not math.isfinite(filled) or filled <= 0:
+        raise OrderStatusUnknownError(f"{what}: exchange reported filled={filled}", client_order_id)
+    price = float(order.get("average") or order.get("price") or fallback_price)
+    return min(filled, requested), price
 
 
 def execute_trade(
     exchange: Exchange,
     notifier: Notifier,
     risk_decision: RiskDecision,
+    signal: Optional[SignalProposal],
     symbol: str,
-    side: str,
     current_price: float,
-    balance: float,
-    dry_run: bool = False,
-) -> Optional[float]:
-    """Execute a trade ONLY after a valid RiskDecision approval.
-
-    CRITICAL: This function MUST NOT be called without a verified RiskDecision
-    with is_approved() == True. The caller (run_bot) enforces this invariant.
+    equity: float,
+    size_multiplier: float = 1.0,
+    dry_run: bool = True,
+    twap_executor: Optional[TWAPExecutor] = None,
+    should_abort: Optional[Callable[[], bool]] = None,
+) -> Optional[Dict[str, Any]]:
+    """Execute an entry ONLY after a valid RiskDecision approval.
 
     Args:
-        exchange: Exchange wrapper.
-        notifier: Telegram notifier.
         risk_decision: Approved RiskDecision from risk-analyst.
+        signal: The SignalProposal the decision refers to.
         symbol: Trading pair.
-        side: "buy" or "sell".
         current_price: Current market price.
-        balance: Available portfolio balance.
-        dry_run: If True, log the trade but don't send real orders.
+        equity: Total portfolio equity in quote currency.
+        size_multiplier: Post-approval scaling (research, regime, external
+            signals). Clamped to [0, 1] — it can only shrink an approved size.
+        dry_run: If True, simulate the fill without sending an order.
+        twap_executor: When given and the order is large enough, the approved
+            amount is split into slices (never more than the approved amount).
+        should_abort: Passed to TWAP; checked between slices.
 
     Returns:
-        Trade amount executed, or None on failure.
+        Fill dict {side, amount, price, client_order_id}, or None if the trade
+        was blocked or rejected.
+
+    Raises:
+        OrderStatusUnknownError (incl. TWAPOutcomeUnknownError): the order may
+        have filled; the caller must block the symbol until it is reconciled.
+        The exception carries ``side`` and ``amount`` attributes.
     """
-    # Safety check — belt and suspenders
-    if not risk_decision.is_approved():
-        logger.critical(
-            "POLICY VIOLATION: execute_trade called without approved RiskDecision "
-            "for signal_id=%s — BLOCKED",
-            risk_decision.signal_id
-        )
+    try:
+        side = verify_trade_authorization(risk_decision, signal, symbol)
+    except TradeBlockedError as exc:
+        logger.critical("POLICY VIOLATION blocked for %s: %s", symbol, exc)
+        notifier.send_message(f"[BLOCKED] {symbol}: {exc}")
         return None
 
-    trade_amount = (balance * risk_decision.adjusted_size_pct) / current_price
-    if trade_amount <= 0:
-        logger.warning("Computed trade_amount is zero or negative — skipping")
+    multiplier = combine_size_multipliers(size_multiplier)
+    size_pct = risk_decision.adjusted_size_pct * multiplier
+    if not (math.isfinite(current_price) and current_price > 0 and math.isfinite(equity) and equity > 0):
+        logger.warning("[%s] Invalid price/equity (%s/%s) — skipping", symbol, current_price, equity)
         return None
+    amount = (equity * size_pct) / current_price
+    if not math.isfinite(amount) or amount <= 0:
+        logger.warning("[%s] Computed trade amount is zero — skipping", symbol)
+        return None
+    use_twap = twap_executor is not None and twap_executor.should_use_twap(amount * current_price)
 
     msg = (
-        f"[{symbol}] {side.upper()} {trade_amount:.6f} @ {current_price:.2f} | "
-        f"size={risk_decision.adjusted_size_pct:.3f} | "
-        f"VaR={risk_decision.var_95:.4f} | "
+        f"[{symbol}] {side.upper()} {amount:.6f} @ {current_price:.2f} | "
+        f"size={size_pct:.4f} | VaR={risk_decision.var_95:.4f} | "
         f"signal_id={risk_decision.signal_id}"
+        + (f" | TWAP x{twap_executor.slices}" if use_twap else "")
     )
 
     if dry_run:
         logger.info("[DRY RUN] %s", msg)
         notifier.send_message(f"[DRY RUN] {msg}")
-        TRADES.labels(symbol, side, str(round(current_price, 2)), str(round(trade_amount, 6))).set(1)
-        return trade_amount
+        TRADES.labels(symbol, side, str(round(current_price, 2)), str(round(amount, 6))).set(1)
+        return {"side": side, "amount": amount, "price": current_price, "client_order_id": None}
 
-    try:
-        logger.info("Placing order: %s", msg)
-        order = exchange.create_order(symbol, "market", side, trade_amount)
-        if order is None:
-            logger.error("[%s] Exchange returned None for order — may not have executed", symbol)
-            notifier.send_message(f"[WARNING] Order may not have executed for {symbol}: exchange returned None")
+    if use_twap:
+        logger.info("Placing TWAP order: %s", msg)
+        try:
+            result = twap_executor.execute(exchange, symbol, side, amount, current_price,
+                                           should_abort=should_abort)
+        except TWAPOutcomeUnknownError as exc:
+            exc.side, exc.amount = side, amount
+            raise
+        if result["filled"] <= 0:
+            logger.error("[%s] TWAP filled nothing: %s", symbol, result["stopped_reason"])
+            notifier.send_message(f"[REJECTED] {symbol} TWAP: {result['stopped_reason']}")
             return None
-        order_id = order.get("id", "unknown")
-        order_status = order.get("status", "unknown")
-        logger.info("[%s] Order placed: id=%s status=%s", symbol, order_id, order_status)
-        notifier.send_message(
-            f"{msg} | order_id={order_id} status={order_status}"
-        )
-        TRADES.labels(symbol, side, str(round(current_price, 2)), str(round(trade_amount, 6))).set(1)
-        return trade_amount
-    except Exception as exc:
-        logger.error("Trade execution failed for %s: %s", symbol, exc)
-        notifier.send_message(f"[ERROR] Trade execution failed for {symbol}: {exc}")
+        if result["stopped_reason"]:
+            notifier.send_message(f"[TWAP PARTIAL] {symbol}: {result['stopped_reason']}")
+        fill_price = result["average_price"] or current_price
+        TRADES.labels(symbol, side, str(round(fill_price, 2)), str(round(result["filled"], 6))).set(1)
+        notifier.send_message(f"{msg} | filled={result['filled']:.6f} in {result['slices_done']} slices")
+        return {"side": side, "amount": result["filled"], "price": fill_price,
+                "client_order_id": result["slice_client_ids"][0]}
+
+    client_order_id = new_client_order_id()
+    logger.info("Placing order: %s client_id=%s", msg, client_order_id)
+    try:
+        order = exchange.create_order(symbol, "market", side, amount, client_order_id=client_order_id)
+        filled, fill_price = _confirmed_fill(order, amount, current_price, client_order_id,
+                                             f"{side} {amount:.6f} {symbol}")
+    except OrderRejectedError as exc:
+        logger.error("[%s] Order rejected: %s", symbol, exc)
+        notifier.send_message(f"[REJECTED] {symbol}: {exc}")
         return None
+    except OrderStatusUnknownError as exc:
+        exc.side, exc.amount = side, amount
+        raise
+
+    logger.info("[%s] Order filled: id=%s status=%s filled=%.6f @ %.2f",
+                symbol, order.get("id"), order.get("status"), filled, fill_price)
+    TRADES.labels(symbol, side, str(round(fill_price, 2)), str(round(filled, 6))).set(1)
+    notifier.send_message(f"{msg} | order_id={order.get('id')} status={order.get('status')}")
+    return {"side": side, "amount": filled, "price": fill_price, "client_order_id": client_order_id}
 
 
 def close_position_order(
@@ -542,651 +620,646 @@ def close_position_order(
     amount: float,
     current_price: float,
     pnl: float,
-    dry_run: bool = False,
+    dry_run: bool = True,
 ) -> bool:
-    """Execute a position-closing order on the exchange.
+    """Place the opposing order to close a position (trailing stop / take-profit).
 
-    This is called when trailing stop or take-profit triggers. It places the
-    opposing order to close the existing position.
-
-    Args:
-        exchange: Exchange wrapper.
-        notifier: Telegram notifier.
-        symbol: Trading pair.
-        side: "sell" to close a long, "buy" to close a short.
-        amount: Number of units to close.
-        current_price: Current market price.
-        pnl: Realized PnL percentage for logging.
-        dry_run: If True, log but don't send real orders.
+    Exits deliberately do not require a RiskDecision and are never blocked by
+    the circuit breaker: reducing exposure must always be possible.
 
     Returns:
-        True if close order was placed successfully (or dry run), False on error.
-    """
-    msg = (
-        f"[{symbol}] CLOSE {side.upper()} {amount:.6f} @ {current_price:.2f} | "
-        f"PnL={pnl*100:.2f}%"
-    )
+        True if the whole position closed (or was simulated), False if the
+        exchange rejected the order (position still open).
 
+    Raises:
+        OrderStatusUnknownError: the close may have (partly) filled; the caller
+        must block the symbol until it is reconciled.
+    """
+    msg = f"[{symbol}] CLOSE {side.upper()} {amount:.6f} @ {current_price:.2f} | PnL={pnl*100:.2f}%"
+    if amount <= 0:
+        logger.warning("[%s] Close order amount is zero — skipping", symbol)
+        return False
     if dry_run:
         logger.info("[DRY RUN] %s", msg)
         notifier.send_message(f"[DRY RUN] {msg}")
         return True
-
-    if amount <= 0:
-        logger.warning("[%s] Close order amount is zero — skipping", symbol)
-        return False
-
+    client_order_id = new_client_order_id()
     try:
-        order = exchange.create_order(symbol, "market", side, amount)
-        if order is None:
-            logger.error("[%s] Close order returned None — position may still be open", symbol)
-            notifier.send_message(f"[WARNING] Close order may not have executed for {symbol}")
-            return False
-        logger.info("[%s] Close order placed: id=%s status=%s", symbol, order.get("id"), order.get("status"))
-        notifier.send_message(msg)
-        return True
-    except Exception as exc:
-        logger.error("[%s] Close order failed: %s", symbol, exc)
-        notifier.send_message(f"[ERROR] Close order failed for {symbol}: {exc}")
+        order = exchange.create_order(symbol, "market", side, amount, client_order_id=client_order_id)
+    except OrderRejectedError as exc:
+        logger.error("[%s] Close order rejected: %s", symbol, exc)
+        notifier.send_message(f"[ERROR] Close order rejected for {symbol}: {exc}")
         return False
+    filled, _ = _confirmed_fill(order, amount, current_price, client_order_id, f"close {symbol}")
+    if filled < amount * 0.999:
+        raise OrderStatusUnknownError(
+            f"close {symbol}: only {filled:.6f} of {amount:.6f} filled", client_order_id)
+    logger.info("[%s] Close order filled: id=%s status=%s", symbol, order.get("id"), order.get("status"))
+    notifier.send_message(msg)
+    return True
 
 
-def run_bot(config: Dict[str, Any]) -> None:
+# ---------------------------------------------------------------------------
+# Start-up guards and data helpers
+# ---------------------------------------------------------------------------
+
+def resolve_dry_run(config: Dict[str, Any], cli_dry_run: bool) -> bool:
+    """Decide whether to run in dry-run mode. Defaults to dry-run.
+
+    Live trading requires config `dry_run: false`. The --dry-run flag or a
+    truthy DRY_RUN env var always forces dry-run; the env var can never turn
+    live trading on.
+    """
+    env = os.environ.get("DRY_RUN", "").strip().lower()
+    if cli_dry_run or env in ("1", "true", "yes", "on"):
+        return True
+    if env in ("0", "false", "no", "off") and config.get("dry_run", True):
+        logger.warning("DRY_RUN=%s ignored — live trading must be enabled in the config file", env)
+    return config.get("dry_run", True) is not False
+
+
+def _acquire_single_instance_lock() -> Any:
+    """Hold an exclusive lock so two bots can never trade the same account."""
+    os.makedirs(os.path.dirname(BOT_LOCK_FILE), exist_ok=True)
+    handle = open(BOT_LOCK_FILE, "a+")
+    try:
+        import fcntl
+        fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except ImportError:
+        logger.warning("fcntl unavailable — single-instance lock not enforced on this OS")
+    except OSError:
+        handle.close()
+        raise RuntimeError(f"Another bot instance holds {BOT_LOCK_FILE} — refusing to start")
+    handle.seek(0)
+    handle.truncate()
+    handle.write(str(os.getpid()))
+    handle.flush()
+    return handle
+
+
+def _prepare_dataframe(ohlcv: list) -> pd.DataFrame:
+    df = pd.DataFrame(ohlcv, columns=["timestamp", "open", "high", "low", "close", "volume"])
+    df["returns"] = df["close"].pct_change()
+    df["volatility"] = df["returns"].rolling(20).std()
+    _add_indicators(df)
+    df.dropna(inplace=True)
+    return df
+
+
+def _atr_ratio(df: pd.DataFrame) -> float:
+    """Current ATR ratio relative to its 90-row average (1.0 if not computable)."""
+    if df is None or "ATRr_14" not in df.columns or len(df) < 90:
+        return 1.0
+    recent = float(df["ATRr_14"].iloc[-1])
+    avg = float(df["ATRr_14"].rolling(90).mean().iloc[-1])
+    return recent / avg if avg > 0 else 1.0
+
+
+def _pairwise_correlations(closes: Dict[str, list]) -> Dict[str, Dict[str, float]]:
+    """Absolute return correlation for every symbol pair, as a nested dict."""
+    matrix: Dict[str, Dict[str, float]] = {s: {} for s in closes}
+    for s1, s2 in itertools.combinations(closes, 2):
+        c1, c2 = closes[s1], closes[s2]
+        n = min(len(c1), len(c2))
+        if n <= 5:
+            continue
+        a, b = np.array(c1[-n:], dtype=float), np.array(c2[-n:], dtype=float)
+        r1, r2 = np.diff(a) / a[:-1], np.diff(b) / b[:-1]
+        if np.std(r1) > 0 and np.std(r2) > 0:
+            corr = abs(float(np.corrcoef(r1, r2)[0, 1]))
+            if not np.isnan(corr):
+                matrix[s1][s2] = matrix[s2][s1] = corr
+    return matrix
+
+
+def _max_pairwise_correlation(closes: Dict[str, list]) -> float:
+    matrix = _pairwise_correlations(closes)
+    return max((c for row in matrix.values() for c in row.values()), default=0.0)
+
+
+def _blended_external_signal(config: Dict[str, Any], symbol: str, exchange: Exchange) -> float:
+    """Weighted sum of the optional external signals (all weights default to 0)."""
+    sig_cfg = config.get("signals") or {}
+    tasks = {
+        "fear_greed": (fetch_fear_greed_signal, [], sig_cfg.get("fear_greed_weight", 0.0)),
+        "funding_rate": (fetch_funding_rate_signal, [symbol], sig_cfg.get("funding_rate_weight", 0.0)),
+        "order_book": (fetch_order_book_imbalance, [symbol, exchange.exchange],
+                       sig_cfg.get("order_book_weight", 0.0)),
+        "google_trends": (fetch_trends_signal, [symbol], sig_cfg.get("google_trends_weight", 0.0)),
+        "on_chain": (fetch_onchain_signal, [symbol, sig_cfg.get("glassnode_api_key", "")],
+                     sig_cfg.get("on_chain_weight", 0.0)),
+        "liquidation_map": (fetch_liquidation_signal, [symbol], sig_cfg.get("liquidation_map_weight", 0.0)),
+    }
+    active = {name: t for name, t in tasks.items() if t[2]}
+    if not active:
+        return 0.0
+    blended = 0.0
+    pool = ThreadPoolExecutor(max_workers=len(active))
+    try:
+        futures = {pool.submit(fn, *args): (name, weight) for name, (fn, args, weight) in active.items()}
+        for fut in as_completed(futures, timeout=10):
+            name, weight = futures[fut]
+            try:
+                value = float(fut.result(timeout=0))
+                if math.isfinite(value):
+                    blended += value * float(weight)
+            except Exception as exc:
+                logger.debug("[%s] Signal %s failed: %s", symbol, name, exc)
+    except Exception as exc:  # as_completed timeout: use what arrived
+        logger.debug("[%s] Signal blending incomplete: %s", symbol, exc)
+    finally:
+        pool.shutdown(wait=False, cancel_futures=True)
+    return blended
+
+
+def _external_signal_factor(blended: float) -> float:
+    """Master's ±10% adjustment, capped at 1.0 by combine_size_multipliers."""
+    return 1.0 + max(-0.1, min(0.1, blended * 0.1))
+
+
+def _handle_unknown_order(
+    state: TradingState, notifier: Notifier, symbol: str, side: str, amount: float,
+    exc: OrderStatusUnknownError,
+) -> None:
+    logger.critical("[%s] ORDER STATUS UNKNOWN (client_id=%s): %s — symbol blocked until reconciled",
+                    symbol, exc.client_order_id, exc)
+    notifier.send_message(
+        f"[ACTION REQUIRED] {symbol} order status unknown (client_id={exc.client_order_id}). "
+        f"Check the exchange, then remove '{symbol}' from 'unreconciled' in {TRADING_STATE_PATH}."
+    )
+    # Updates the in-memory block before writing, so the symbol stays blocked
+    # for this process even if the write fails (TradingStatePersistError).
+    state.mark_unreconciled(symbol, side, amount, exc.client_order_id, str(exc))
+
+
+class _Retrainer:
+    """Runs AutoRetrainer off the trading loop: at most one run at a time and
+    at most one per cooldown, so a training job never stalls exit management."""
+
+    COOLDOWN_S = 24 * 3600
+
+    def __init__(self, auto_retrainer: AutoRetrainer) -> None:
+        self._auto = auto_retrainer
+        self._thread: Optional[threading.Thread] = None
+        self._last_start = 0.0
+
+    def record_close(self, won: bool, config: Dict[str, Any], notifier: Notifier) -> None:
+        try:
+            self._auto.record_trade(won)
+            if not self._auto.should_retrain():
+                return
+        except Exception as exc:
+            logger.debug("AutoRetrainer record failed: %s", exc)
+            return
+        if self._thread is not None and self._thread.is_alive():
+            return
+        if time.time() - self._last_start < self.COOLDOWN_S:
+            return
+        self._last_start = time.time()
+        self._thread = threading.Thread(target=self._auto.trigger_retraining,
+                                        args=(config, notifier), daemon=True, name="auto-retrain")
+        self._thread.start()
+
+
+# ---------------------------------------------------------------------------
+# Main loop
+# ---------------------------------------------------------------------------
+
+def run_bot(config: Dict[str, Any], dry_run: bool = True) -> None:
     """Main trading loop with ruflo multi-agent orchestration.
 
-    Initializes all components, then runs the per-symbol trading loop.
-    Each iteration runs the full agent pipeline:
-        1. Fetch OHLCV data
-        2. Run pipeline (market-analyst → strategist → risk-analyst)
-        3. Execute trade ONLY if RiskDecision approves
-
-    Args:
-        config: Full bot configuration dictionary.
+    Each cycle:
+        1. Fetch prices and TOTAL equity; skip the whole cycle if either fails.
+        2. Feed equity to the CircuitBreaker (persisted peak, day/week
+           baselines and latches).
+        3. Manage exits for open positions (persisted across restarts) — exits
+           are never blocked by the circuit breaker or the news filter.
+        4. If no breaker is open and no news window is active, run
+           market-analyst → strategist → risk-analyst for symbols without a
+           position, and execute ONLY an approved, signal-matched decision.
     """
     global _stop_requested
     _stop_requested = False
 
-    # Register signal handlers for graceful shutdown (SIGTERM from Docker/systemd, SIGINT from Ctrl+C)
+    lock_handle = _acquire_single_instance_lock()
+
     signal.signal(signal.SIGTERM, _signal_handler)
     signal.signal(signal.SIGINT, _signal_handler)
 
-    # Remove any leftover stop sentinel from a previous run
     if os.path.exists(BOT_STOP_FILE):
         os.remove(BOT_STOP_FILE)
         logger.info("Cleared previous stop sentinel")
 
     # ---- Initialize components ----
-    ai_engine = AIEngine(config)
     exchange = Exchange(config)
+    if not dry_run and not exchange.has_credentials:
+        raise RuntimeError("Live trading requested but exchange API keys are not set")
     notifier = Notifier(config)
-    orchestrator = TradingOrchestrator(config)
+    state = TradingState(TRADING_STATE_PATH)          # raises if unreadable
+    circuit_breaker = CircuitBreaker(config)           # the ONE breaker for this process
+    orchestrator = TradingOrchestrator(config, circuit_breaker=circuit_breaker)
+    ai_engine = AIEngine(config)
     qm_client = QuantMindClient(config)
 
-    # ---- Enhancement modules (all fail-safe) ----
-    circuit_breaker = CircuitBreaker(config)
+    # ---- Enhancement modules ----
     portfolio_manager = PortfolioManager(config)
     twap_executor = TWAPExecutor(config)
     regime_detector = RegimeDetector()
-    auto_retrainer = AutoRetrainer(config)
+    retrainer = _Retrainer(AutoRetrainer(config))
     arb_scanner = ArbitrageScanner(config)
-    _last_cb_alert_time: float = 0.0  # rate-limit circuit breaker Telegram alerts
+    last_cb_alert = 0.0
 
-    symbols = config["data"]["symbols"]
-    dry_run = config.get("dry_run", True)
-    # Column names match _add_indicators() — Ichimoku primary, BB+ATR+OBV supporting
-    features = [
-        "close", "volume", "volatility",
-        "ICH_tenkan", "ICH_kijun", "ICH_span_a", "ICH_span_b",
-        "ICH_cloud_top", "ICH_cloud_bot", "ICH_tk_cross",
-        "BBL_20_2.0", "BBM_20_2.0", "BBU_20_2.0",
-        "ATRr_14", "OBV",
-    ]
+    symbols = list(config["data"]["symbols"])
+    timeframe = config["data"]["timeframe"]
+    candles = max(int(config["data"].get("lookback", MIN_CANDLES)), MIN_CANDLES)
+    # Spot accounts cannot short: sell signals with no position are skipped
+    # unless the account supports it (margin/futures) and allow_short is set.
+    allow_short = bool((config.get("trading") or {}).get("allow_short", False))
 
-    # ---- Per-symbol state ----
-    positions: Dict[str, Optional[str]] = {s: None for s in symbols}
-    entry_prices: Dict[str, float] = {s: 0.0 for s in symbols}
-    highest_prices: Dict[str, float] = {s: 0.0 for s in symbols}
-    trade_amounts: Dict[str, float] = {s: 0.0 for s in symbols}
+    if dry_run:
+        state.init_paper_cash(config.get("paper_balance", DEFAULT_PAPER_BALANCE))
 
-    # ---- Portfolio-level state ----
-    try:
-        initial_balance = float(exchange.get_balance("USDT").get("free", 0.0))
-    except Exception:
-        initial_balance = 0.0
-
-    start_of_day_balance = initial_balance
-    start_of_week_balance = initial_balance
-    portfolio_peak = initial_balance
-    # Daily and weekly balance reset tracking (for circuit breaker accuracy)
-    last_reset_day = datetime.now(timezone.utc).date()
-    last_reset_week = datetime.now(timezone.utc).isocalendar()[:2]  # (year, week_num)
-
-    # Per-symbol close price cache for pairwise correlation computation
     symbol_close_cache: Dict[str, list] = {s: [] for s in symbols}
-    open_positions_meta: Dict[str, Any] = {}
-
-    # ---- Dashboard state tracking ----
-    current_prices: Dict[str, float] = {s: 0.0 for s in symbols}
-    regime_cache: Dict[str, Any] = {}       # symbol → {regime, confidence, indicators}
-    recent_signals_cache: list = []          # last 20 SignalProposals (as dicts)
-    recent_verdicts_cache: list = []         # last 20 RegimeVerdicts (as dicts)
+    current_prices: Dict[str, float] = {}
+    regime_cache: Dict[str, Any] = {}
+    recent_signals_cache: list = []
+    recent_verdicts_cache: list = []
     last_risk_metrics: Dict[str, float] = {}
-    pipeline_stats: Dict[str, int] = {
-        "cycles": 0, "approvals": 0, "rejections": 0, "cb_events": 0
-    }
+    pipeline_stats: Dict[str, int] = {"cycles": 0, "approvals": 0, "rejections": 0, "cb_events": 0}
+    equity = 0.0
+    initial_equity: Optional[float] = None
+    pnl: Dict[str, float] = {"daily_pnl_pct": 0.0, "weekly_pnl_pct": 0.0}
+    # Set when the trading state could not be written (e.g. disk full): the
+    # in-memory positions keep being managed, but no new entries until restart.
+    state_persist_error: Optional[str] = None
 
-    logger.info(
-        "Bot started | symbols=%s | dry_run=%s | initial_balance=%.2f USDT",
-        symbols, dry_run, initial_balance
-    )
+    if state.positions:
+        logger.info("Restored open positions: %s", list(state.positions))
+    if state.unreconciled:
+        notifier.send_message(f"[ACTION REQUIRED] Unreconciled orders block: {list(state.unreconciled)}")
+    logger.info("Bot started | symbols=%s | dry_run=%s | candles=%d", symbols, dry_run, candles)
 
     while _is_running():
         try:
-            # ---- Circuit breaker check ----
-            if circuit_breaker.is_open():
-                cb_status = circuit_breaker.status()
-                logger.warning("Circuit breaker open — %s", cb_status.get("reason", ""))
-                if time.time() - _last_cb_alert_time > 3600:
+            PIPELINE_CYCLES.inc()
+            pipeline_stats["cycles"] += 1
+
+            # ---- Prices and TOTAL equity: skip the whole cycle on any data failure ----
+            priced = sorted(set(symbols) | set(state.positions))
+            try:
+                current_prices = {s: exchange.get_price(s) for s in priced}
+                if dry_run:
+                    equity = state.paper_equity(current_prices)
+                else:
+                    equity = exchange.get_equity(QUOTE_CURRENCY, priced, current_prices)
+                pnl = circuit_breaker.update_equity(equity)
+            except (ExchangeDataError, ValueError) as exc:
+                logger.error("Skipping cycle — account data unavailable: %s", exc)
+                time.sleep(60)
+                continue
+            if initial_equity is None:
+                initial_equity = equity
+
+            BALANCE.set(equity)
+            TOTAL_PROFIT_LOSS.set(equity - initial_equity)
+            OPEN_POSITIONS.set(len(state.positions))
+
+            # ---- Entry gates (exits below are never gated) ----
+            halt_reason = circuit_breaker.hard_halt_reason()
+            if halt_reason:
+                logger.warning("Circuit breaker open — new entries halted: %s", halt_reason)
+                if time.time() - last_cb_alert > 3600:
+                    status = circuit_breaker.status()
                     notifier.send_message(
-                        f"[CIRCUIT BREAKER] Trading halted: {cb_status.get('reason')} "
-                        f"| Resume at: {cb_status.get('resume_at')}"
+                        f"[CIRCUIT BREAKER] New entries halted: {status['reason']} "
+                        f"| Resume at: {status['resume_at']}"
                     )
-                    _last_cb_alert_time = time.time()
-                time.sleep(60)
-                continue
-
-            # ---- News event filter ----
-            if is_high_impact_window():
+                    last_cb_alert = time.time()
+            news_block = False
+            if not halt_reason and is_high_impact_window():
                 next_ev = get_next_event()
-                ev_name = next_ev["name"] if next_ev else "unknown event"
-                logger.info("High-impact event window active (%s) — skipping cycle", ev_name)
-                time.sleep(60)
-                continue
+                news_block = True
+                logger.info("High-impact event window (%s) — new entries paused",
+                            next_ev["name"] if next_ev else "unknown event")
+            if state_persist_error:
+                logger.error("Trading state not persisted (%s) — new entries halted until restart",
+                             state_persist_error)
+            entries_allowed = not halt_reason and not news_block and not state_persist_error
 
-            # ---- Arbitrage scan (alert only) ----
+            # ---- Arbitrage scan (alert only, never trades) ----
             if config.get("arbitrage", {}).get("enabled", False):
-                for sym in config["data"]["symbols"]:
+                for sym in symbols:
                     try:
                         arb_opp = arb_scanner.scan(sym)
                         if arb_opp:
-                            msg = (
+                            notifier.send_message(
                                 f"[ARBITRAGE] {sym}: buy {arb_opp['buy_exchange']} "
                                 f"@ {arb_opp['buy_price']:.4f}, sell {arb_opp['sell_exchange']} "
                                 f"@ {arb_opp['sell_price']:.4f}, spread={arb_opp['spread_pct']:.3f}%"
                             )
-                            notifier.send_message(msg)
-                    except Exception as _arb_exc:
-                        logger.debug("Arbitrage scan error for %s: %s", sym, _arb_exc)
+                    except Exception as arb_exc:
+                        logger.debug("Arbitrage scan error for %s: %s", sym, arb_exc)
 
-            # ---- Update global metrics ----
-            try:
-                balance_info = exchange.get_balance("USDT")
-                current_balance = float(balance_info.get("free", 0.0))
-            except Exception:
-                current_balance = initial_balance
-
-            portfolio_peak = max(portfolio_peak, current_balance)
-            BALANCE.set(current_balance)
-            TOTAL_PROFIT_LOSS.set(current_balance - initial_balance)
-            OPEN_POSITIONS.set(sum(1 for p in positions.values() if p is not None))
-            PIPELINE_CYCLES.inc()
-            pipeline_stats["cycles"] += 1
-
-            # ---- Daily/Weekly balance reset for circuit breaker accuracy ----
-            now_utc = datetime.now(timezone.utc)
-            today = now_utc.date()
-            this_week = now_utc.isocalendar()[:2]
-            if today != last_reset_day:
-                start_of_day_balance = current_balance
-                last_reset_day = today
-                logger.info("Daily balance reset: %.2f USDT", start_of_day_balance)
+            blocked = state.blocked_symbols(priced)
+            for symbol in priced:
+                if symbol in blocked:
+                    logger.warning("[%s] Blocked: unreconciled order — skipping until reconciled", symbol)
+                    continue
                 try:
-                    circuit_breaker.reset_daily()
-                except Exception:
-                    pass
-            if this_week != last_reset_week:
-                start_of_week_balance = current_balance
-                last_reset_week = this_week
-                logger.info("Weekly balance reset: %.2f USDT", start_of_week_balance)
-
-            # ---- Per-symbol trading loop ----
-            for symbol in symbols:
-                try:
-                    # Fetch and prepare OHLCV data
-                    ohlcv = exchange.fetch_ohlcv(
-                        symbol,
-                        config["data"]["timeframe"],
-                        limit=config["data"]["lookback"],
-                    )
+                    ohlcv = exchange.fetch_ohlcv(symbol, timeframe, limit=candles)
                     if not ohlcv:
-                        logger.warning("[%s] Empty OHLCV response — skipping cycle", symbol)
+                        logger.warning("[%s] Empty OHLCV response — skipping", symbol)
                         continue
-                    df = pd.DataFrame(
-                        ohlcv,
-                        columns=["timestamp", "open", "high", "low", "close", "volume"]
-                    )
-                    df["returns"] = df["close"].pct_change()
-                    df["volatility"] = df["returns"].rolling(20).std()
-                    # Compute indicators with pure pandas/numpy (no pandas-ta dependency)
-                    _add_indicators(df)
-                    df.dropna(inplace=True)
-                    # Cache recent close prices for cross-symbol correlation
-                    symbol_close_cache[symbol] = df["close"].values[-30:].tolist()
-                    # Write chart data for dashboard Ichimoku overlay
+                    df = _prepare_dataframe(ohlcv)
+                    if symbol in symbol_close_cache:
+                        symbol_close_cache[symbol] = df["close"].values[-CORRELATION_WINDOW:].tolist()
                     _write_chart_data(symbol, df)
 
                     if len(df) < 30:
-                        logger.warning("[%s] Insufficient data after indicators", symbol)
+                        logger.warning("[%s] Insufficient data after indicators (%d rows)", symbol, len(df))
                         continue
 
-                    current_price = float(df["close"].iloc[-1])
-                    current_prices[symbol] = current_price   # track for dashboard
-
-                    # ---- Market regime detection ----
-                    try:
-                        regime = regime_detector.predict(df)
-                        regime_multiplier = regime_detector.get_position_multiplier(regime)
-                    except Exception as _rd_exc:
-                        logger.debug("[%s] Regime detect failed: %s", symbol, _rd_exc)
-                        regime = "sideways"
-                        regime_multiplier = 0.8
-
-                    # ---- Blended market signals (parallel fetch) ----
-                    _sig_cfg = config.get("signals", {})
-                    _blended_signal = 0.0
-                    try:
-                        from concurrent.futures import ThreadPoolExecutor, as_completed
-                        _sig_tasks = {
-                            "fear_greed": (fetch_fear_greed_signal, [], _sig_cfg.get("fear_greed_weight", 0.0)),
-                            "funding_rate": (fetch_funding_rate_signal, [symbol], _sig_cfg.get("funding_rate_weight", 0.0)),
-                            "order_book": (fetch_order_book_imbalance, [symbol, exchange._exchange], _sig_cfg.get("order_book_weight", 0.0)),
-                            "google_trends": (fetch_trends_signal, [symbol], _sig_cfg.get("google_trends_weight", 0.0)),
-                            "on_chain": (fetch_onchain_signal, [symbol, _sig_cfg.get("glassnode_api_key", "")], _sig_cfg.get("on_chain_weight", 0.0)),
-                            "liquidation_map": (fetch_liquidation_signal, [symbol], _sig_cfg.get("liquidation_map_weight", 0.0)),
-                        }
-                        with ThreadPoolExecutor(max_workers=6) as pool:
-                            futures = {
-                                pool.submit(fn, *args): (name, weight)
-                                for name, (fn, args, weight) in _sig_tasks.items()
-                            }
-                            for fut in as_completed(futures, timeout=10):
-                                name, weight = futures[fut]
-                                try:
-                                    sig_val = fut.result(timeout=0)
-                                    _blended_signal += sig_val * weight
-                                except Exception as _fs_exc:
-                                    logger.debug("[%s] Signal %s failed: %s", symbol, name, _fs_exc)
-                        logger.debug("[%s] Blended external signal=%.3f", symbol, _blended_signal)
-                    except Exception as _sig_exc:
-                        logger.debug("[%s] Signal blending error: %s", symbol, _sig_exc)
+                    current_price = current_prices[symbol]
 
                     # ---- Manage existing position exits ----
-                    if positions[symbol] is not None:
-                        pnl = (
-                            (current_price - entry_prices[symbol]) / entry_prices[symbol]
-                            if entry_prices[symbol] > 0 else 0.0
-                        )
-                        take_profit_pct = config["trading"].get("take_profit_percentage", 0.04)
-                        if config["trading"].get("dynamic_take_profit", {}).get("enabled"):
-                            vol = float(df["volatility"].iloc[-1])
-                            mult = config["trading"]["dynamic_take_profit"].get(
-                                "volatility_multiplier", 2
-                            )
-                            take_profit_pct = vol * mult
+                    pos = state.positions.get(symbol)
+                    if pos is not None:
+                        _manage_exit(config, df, state, exchange, notifier, symbol, pos,
+                                     current_price, dry_run, retrainer)
+                        continue
 
-                        trailing_pct = config["trading"].get(
-                            "trailing_stop", {}
-                        ).get("percentage", 0.01)
+                    if not entries_allowed or symbol not in symbols:
+                        continue
 
-                        if positions[symbol] == "buy":
-                            highest_prices[symbol] = max(
-                                highest_prices[symbol], current_price
-                            )
-                            trailing_stop = highest_prices[symbol] * (1 - trailing_pct)
-                            if current_price < trailing_stop or pnl > take_profit_pct:
-                                logger.info(
-                                    "[%s] Closing LONG position | PnL=%.4f", symbol, pnl
-                                )
-                                closed = close_position_order(
-                                    exchange=exchange,
-                                    notifier=notifier,
-                                    symbol=symbol,
-                                    side="sell",
-                                    amount=trade_amounts[symbol],
-                                    current_price=current_price,
-                                    pnl=pnl,
-                                    dry_run=dry_run,
-                                )
-                                if closed or dry_run:
-                                    TRADES.labels(
-                                        symbol, "sell",
-                                        str(round(current_price, 2)),
-                                        str(round(trade_amounts[symbol], 6))
-                                    ).set(1)
-                                    positions[symbol] = None
-                                    open_positions_meta.pop(symbol, None)
-                                    try:
-                                        circuit_breaker.update(pnl)
-                                        auto_retrainer.record_trade(pnl > 0)
-                                    except Exception:
-                                        pass
+                    # ---- Market regime (GaussianMixture) — may only shrink size ----
+                    try:
+                        regime = regime_detector.predict(df)
+                        regime_factor = regime_detector.get_position_multiplier(regime)
+                    except Exception as rd_exc:
+                        logger.debug("[%s] Regime detect failed: %s", symbol, rd_exc)
+                        regime_factor = 0.8
 
-                        elif positions[symbol] == "sell":
-                            highest_prices[symbol] = min(
-                                highest_prices[symbol], current_price
-                            )
-                            trailing_stop = highest_prices[symbol] * (1 + trailing_pct)
-                            if current_price > trailing_stop or pnl < -take_profit_pct:
-                                logger.info(
-                                    "[%s] Closing SHORT position | PnL=%.4f", symbol, pnl
-                                )
-                                closed = close_position_order(
-                                    exchange=exchange,
-                                    notifier=notifier,
-                                    symbol=symbol,
-                                    side="buy",
-                                    amount=trade_amounts[symbol],
-                                    current_price=current_price,
-                                    pnl=pnl,
-                                    dry_run=dry_run,
-                                )
-                                if closed or dry_run:
-                                    TRADES.labels(
-                                        symbol, "buy",
-                                        str(round(current_price, 2)),
-                                        str(round(trade_amounts[symbol], 6))
-                                    ).set(1)
-                                    positions[symbol] = None
-                                    open_positions_meta.pop(symbol, None)
-                                    try:
-                                        circuit_breaker.update(pnl)
-                                        auto_retrainer.record_trade(pnl > 0)
-                                    except Exception:
-                                        pass
+                    blended = _blended_external_signal(config, symbol, exchange)
 
                     # ---- Run multi-agent pipeline for new entries ----
-                    if positions[symbol] is None:
-                        portfolio_state = build_portfolio_state(
-                            exchange=exchange,
-                            initial_balance=initial_balance,
-                            start_of_day_balance=start_of_day_balance,
-                            start_of_week_balance=start_of_week_balance,
-                            portfolio_peak=portfolio_peak,
-                            open_positions=open_positions_meta,
-                            df=df,
-                        )
-
-                        risk_decision = orchestrator.run_pipeline(
-                            df=df,
-                            symbols=[symbol],
-                            ai_engine=ai_engine,
-                            portfolio_state=portfolio_state,
-                        )
-
-                        # ---- Update Prometheus regime metric + dashboard cache ----
-                        last_regime = orchestrator._last_regime
-                        if last_regime is not None:
-                            regime_code = REGIME_CODES.get(last_regime.regime_type, 0)
-                            REGIME_GAUGE.labels(symbol=symbol, regime=last_regime.regime_type).set(
-                                regime_code
-                            )
-                            regime_cache[symbol] = {
-                                "regime": last_regime.regime_type,
-                                "confidence": last_regime.confidence,
-                                "indicators": last_regime.indicator_values,
-                            }
-                            # Cache recent regime verdict for dashboard
-                            try:
-                                v_dict = {
-                                    "regime_type": last_regime.regime_type,
-                                    "confidence": last_regime.confidence,
-                                    "symbols": last_regime.symbols,
-                                    "timestamp": last_regime.timestamp,
-                                    "verdict_id": last_regime.verdict_id,
-                                    "indicator_values": last_regime.indicator_values,
-                                }
-                                recent_verdicts_cache.append(v_dict)
-                                if len(recent_verdicts_cache) > 50:
-                                    recent_verdicts_cache.pop(0)
-                            except Exception:
-                                pass
-
-                        # Cache last signal for dashboard
-                        last_signal = orchestrator._last_signal
-                        if last_signal is not None:
-                            try:
-                                s_dict = {
-                                    "symbol": last_signal.symbol,
-                                    "side": last_signal.side,
-                                    "size_pct": last_signal.size_pct,
-                                    "confidence": last_signal.confidence,
-                                    "strategy_name": last_signal.strategy_name,
-                                    "anomaly_type": last_signal.anomaly_type,
-                                    "anomaly_score": last_signal.anomaly_score,
-                                    "regime_verdict_id": last_signal.regime_verdict_id,
-                                    "signal_id": last_signal.signal_id,
-                                    "timestamp": last_signal.timestamp,
-                                }
-                                recent_signals_cache.append(s_dict)
-                                if len(recent_signals_cache) > 50:
-                                    recent_signals_cache.pop(0)
-                            except Exception:
-                                pass
-
-                        if risk_decision is None:
-                            continue
-
-                        if risk_decision.circuit_breaker_triggered:
-                            CIRCUIT_BREAKER_EVENTS.labels(
-                                reason=risk_decision.circuit_breaker_reason or "UNKNOWN"
-                            ).inc()
-                            pipeline_stats["cb_events"] += 1
-                            logger.warning(
-                                "[%s] Circuit breaker: %s",
-                                symbol, risk_decision.circuit_breaker_reason
-                            )
-
-                        # Capture risk metrics for dashboard
-                        last_risk_metrics.update({
-                            "var_95": risk_decision.var_95,
-                            "cvar_95": risk_decision.cvar_95,
-                            "sharpe_ratio": risk_decision.sharpe_ratio,
-                            "drawdown_pct": getattr(orchestrator._risk_agent, "_state", {})
-                                .get("current_drawdown_pct", 0.0),
-                        })
-
-                        # ---- Execute trade ONLY if approved ----
-                        if risk_decision.is_approved():
-                            PIPELINE_APPROVALS.inc()
-                            pipeline_stats["approvals"] += 1
-                            signal = orchestrator._last_signal
-                            side = signal.side if signal else "buy"
-
-                            # Portfolio correlation guard
-                            if not portfolio_manager.correlation_check(symbol, open_positions_meta):
-                                logger.info("[%s] Correlation block — skipping trade", symbol)
-                                PIPELINE_REJECTIONS.inc()
-                                pipeline_stats["rejections"] += 1
-                                continue
-
-                            # Research-backed position sizing (#3)
-                            qm_cfg = config.get("quantmind", {})
-                            if qm_cfg.get("research_position_sizing", True):
-                                research_multiplier = qm_client.get_research_signal_multiplier(symbol)
-                                research_sentiment = qm_client.get_research_sentiment(symbol)
-                                logger.info(
-                                    "[%s] QuantMind — sentiment: %.3f  position multiplier: %.3fx",
-                                    symbol, research_sentiment, research_multiplier,
-                                )
-                                risk_decision.adjusted_size_pct = round(
-                                    risk_decision.adjusted_size_pct * research_multiplier, 6
-                                )
-
-                            # Apply regime multiplier to position size
-                            risk_decision.adjusted_size_pct = round(
-                                risk_decision.adjusted_size_pct * regime_multiplier, 6
-                            )
-
-                            # Apply blended external signal as minor adjustment (±10%)
-                            if _blended_signal != 0.0:
-                                _signal_adj = 1.0 + max(-0.1, min(0.1, _blended_signal * 0.1))
-                                risk_decision.adjusted_size_pct = round(
-                                    risk_decision.adjusted_size_pct * _signal_adj, 6
-                                )
-
-                            trade_amount_usdt = risk_decision.adjusted_size_pct * portfolio_state["balance"]
-
-                            # TWAP execution for large orders
-                            if twap_executor.should_use_twap(trade_amount_usdt):
-                                trade_qty = trade_amount_usdt / current_price
-                                twap_results = twap_executor.execute(
-                                    exchange_client=exchange._exchange,
-                                    symbol=symbol,
-                                    side=side,
-                                    total_amount=trade_qty,
-                                    dry_run=dry_run,
-                                )
-                                amount = trade_qty if twap_results else None
-                            else:
-                                amount = execute_trade(
-                                    exchange=exchange,
-                                    notifier=notifier,
-                                    risk_decision=risk_decision,
-                                    symbol=symbol,
-                                    side=side,
-                                    current_price=current_price,
-                                    balance=portfolio_state["balance"],
-                                    dry_run=dry_run,
-                                )
-
-                            if amount is not None:
-                                positions[symbol] = side
-                                entry_prices[symbol] = current_price
-                                highest_prices[symbol] = current_price
-                                trade_amounts[symbol] = amount
-                                open_positions_meta[symbol] = {
-                                    "side": side,
-                                    "concentration_pct": risk_decision.adjusted_size_pct,
-                                }
-
-                            # Auto-retrainer: record trade result (approximate by signal confidence)
-                            try:
-                                trade_won = (amount is not None)
-                                auto_retrainer.record_trade(trade_won)
-                                if auto_retrainer.should_retrain():
-                                    auto_retrainer.trigger_retraining(config, notifier)
-                            except Exception as _ar_exc:
-                                logger.debug("AutoRetrainer record failed: %s", _ar_exc)
-
-                            # Update circuit breaker (placeholder; real P&L computed on close)
-                            try:
-                                circuit_breaker.update(0.0)
-                            except Exception:
-                                pass
-                        else:
-                            PIPELINE_REJECTIONS.inc()
-                            pipeline_stats["rejections"] += 1
-
-                except Exception as exc:
-                    logger.error(
-                        "Error in trading loop for %s: %s", symbol, exc
+                    risk_positions = state.risk_positions(current_prices)
+                    portfolio_state = {
+                        "balance": equity,
+                        "daily_pnl_pct": pnl["daily_pnl_pct"],
+                        "weekly_pnl_pct": pnl["weekly_pnl_pct"],
+                        "portfolio_peak": pnl["portfolio_peak"],
+                        "open_positions": risk_positions,
+                        "atr_ratio": _atr_ratio(df),
+                        "correlations": _pairwise_correlations(symbol_close_cache),
+                    }
+                    risk_decision = orchestrator.run_pipeline(
+                        df=df, symbols=[symbol], ai_engine=ai_engine,
+                        portfolio_state=portfolio_state,
                     )
+                    signal_proposal = orchestrator._last_signal
+                    _cache_dashboard_items(orchestrator, symbol, regime_cache,
+                                           recent_verdicts_cache, recent_signals_cache)
+
+                    if risk_decision is None:
+                        continue
+
+                    if risk_decision.circuit_breaker_triggered:
+                        CIRCUIT_BREAKER_EVENTS.labels(
+                            reason=(risk_decision.circuit_breaker_reason or "UNKNOWN").split(":")[0]
+                        ).inc()
+                        pipeline_stats["cb_events"] += 1
+                        logger.warning("[%s] Circuit breaker: %s", symbol, risk_decision.circuit_breaker_reason)
+
+                    last_risk_metrics.update({
+                        "var_95": risk_decision.var_95,
+                        "cvar_95": risk_decision.cvar_95,
+                        "sharpe_ratio": risk_decision.sharpe_ratio,
+                        "drawdown_pct": pnl.get("drawdown_pct", 0.0),
+                    })
+
+                    if not risk_decision.is_approved():
+                        PIPELINE_REJECTIONS.inc()
+                        pipeline_stats["rejections"] += 1
+                        continue
+
+                    if signal_proposal is not None and signal_proposal.side == "sell" and not allow_short:
+                        logger.info("[%s] Sell signal skipped — no position and shorting disabled", symbol)
+                        continue
+
+                    # Portfolio correlation guard (master's BTC/ETH rule)
+                    meta = {s: {"side": p["side"], "concentration_pct": p["value"] / equity}
+                            for s, p in risk_positions.items()}
+                    if not portfolio_manager.correlation_check(symbol, meta):
+                        logger.info("[%s] Correlation block — skipping trade", symbol)
+                        PIPELINE_REJECTIONS.inc()
+                        pipeline_stats["rejections"] += 1
+                        continue
+
+                    PIPELINE_APPROVALS.inc()
+                    pipeline_stats["approvals"] += 1
+
+                    # Post-approval sizing: every factor may only shrink the size.
+                    research_factor = 1.0
+                    if config.get("quantmind", {}).get("research_position_sizing", True):
+                        research_factor = qm_client.get_research_signal_multiplier(symbol)
+                    size_multiplier = combine_size_multipliers(
+                        research_factor, regime_factor, _external_signal_factor(blended)
+                    )
+                    logger.info("[%s] Size factors: research=%.3f regime=%.3f signal=%.3f -> x%.3f",
+                                symbol, research_factor, regime_factor,
+                                _external_signal_factor(blended), size_multiplier)
+
+                    try:
+                        fill = execute_trade(
+                            exchange=exchange, notifier=notifier,
+                            risk_decision=risk_decision, signal=signal_proposal,
+                            symbol=symbol, current_price=current_price, equity=equity,
+                            size_multiplier=size_multiplier, dry_run=dry_run,
+                            twap_executor=twap_executor,
+                            should_abort=lambda: (not _is_running()) or circuit_breaker.is_open(),
+                        )
+                    except TWAPOutcomeUnknownError as exc:
+                        # Block the symbol first; then record the confirmed slices so the
+                        # operator sees them when reconciling.
+                        try:
+                            _handle_unknown_order(state, notifier, symbol, exc.side, exc.amount, exc)
+                        finally:
+                            if exc.filled > 0:
+                                if dry_run:
+                                    state.paper_fill(exc.side, exc.filled, exc.average_price or current_price)
+                                state.open_position(symbol, exc.side, exc.filled,
+                                                    exc.average_price or current_price,
+                                                    risk_decision.signal_id,
+                                                    exc.slice_client_ids[0] if exc.slice_client_ids else None)
+                        continue
+                    except OrderStatusUnknownError as exc:
+                        _handle_unknown_order(state, notifier, symbol, getattr(exc, "side", "?"),
+                                              getattr(exc, "amount", 0.0), exc)
+                        continue
+
+                    if fill is not None:
+                        if dry_run:
+                            state.paper_fill(fill["side"], fill["amount"], fill["price"])
+                        state.open_position(symbol, fill["side"], fill["amount"], fill["price"],
+                                            risk_decision.signal_id, fill["client_order_id"])
+
+                except TradingStatePersistError as exc:
+                    state_persist_error = state_persist_error or str(exc)
+                    logger.critical("[%s] State write failed: %s — new entries halted", symbol, exc)
                     notifier.send_message(
-                        f"[ERROR] Trading loop error for {symbol}: {exc}"
+                        f"[ACTION REQUIRED] {symbol}: trading state could not be saved ({exc}). "
+                        f"New entries halted; check disk and {TRADING_STATE_PATH}, then restart."
                     )
+                except Exception as exc:
+                    logger.exception("Error in trading loop for %s: %s", symbol, exc)
+                    notifier.send_message(f"[ERROR] Trading loop error for {symbol}: {exc}")
 
-            # ---- Compute pairwise correlation for circuit breaker ----
+            # ---- Pairwise correlation telemetry for the risk analyst ----
             if len(symbols) > 1:
-                try:
-                    import itertools
-                    max_corr = 0.0
-                    sym_pairs = list(itertools.combinations(symbols, 2))
-                    for s1, s2 in sym_pairs:
-                        c1 = symbol_close_cache.get(s1, [])
-                        c2 = symbol_close_cache.get(s2, [])
-                        min_len = min(len(c1), len(c2))
-                        if min_len > 5:
-                            import numpy as _np
-                            r1 = _np.diff(c1[-min_len:]) / _np.array(c1[-min_len:-1])
-                            r2 = _np.diff(c2[-min_len:]) / _np.array(c2[-min_len:-1])
-                            if _np.std(r1) > 0 and _np.std(r2) > 0:
-                                corr = abs(float(_np.corrcoef(r1, r2)[0, 1]))
-                                if not _np.isnan(corr):
-                                    max_corr = max(max_corr, corr)
-                    orchestrator.update_portfolio_correlation(max_corr)
-                except Exception as _corr_exc:
-                    logger.debug("Correlation computation failed: %s", _corr_exc)
+                orchestrator.update_portfolio_correlation(_max_pairwise_correlation(symbol_close_cache))
 
-            # ---- Write live state for Streamlit dashboard ----
-            try:
-                risk_agent_state = getattr(
-                    getattr(orchestrator, "_risk_agent", None), "_state", {}
-                ) or {}
-                _write_bot_state(
-                    running=True,
-                    balance=current_balance,
-                    initial_balance=initial_balance,
-                    daily_pnl_pct=(current_balance - start_of_day_balance) / start_of_day_balance
-                        if start_of_day_balance > 0 else 0.0,
-                    weekly_pnl_pct=(current_balance - start_of_week_balance) / start_of_week_balance
-                        if start_of_week_balance > 0 else 0.0,
-                    positions=positions,
-                    entry_prices=entry_prices,
-                    current_prices=current_prices,
-                    regimes=regime_cache,
-                    pipeline_stats=dict(pipeline_stats),
-                    risk_state=risk_agent_state,
-                    last_risk_metrics=dict(last_risk_metrics),
-                    recent_signals=list(recent_signals_cache),
-                    recent_verdicts=list(recent_verdicts_cache),
-                )
-            except Exception as _state_exc:
-                logger.debug("State write failed: %s", _state_exc)
-
+            _write_dashboard_state(True, equity, initial_equity, pnl, state, current_prices,
+                                   regime_cache, pipeline_stats, orchestrator, last_risk_metrics,
+                                   recent_signals_cache, recent_verdicts_cache)
             time.sleep(60)
 
         except Exception as exc:
-            logger.error("Main bot loop error: %s", exc)
+            logger.exception("Main bot loop error: %s", exc)
             notifier.send_message(f"[ERROR] Main bot loop: {exc}")
             time.sleep(60)
 
-    # ---- Bot has stopped — write final state and clean up ----
     logger.info("Bot loop exited cleanly | cycles=%d approvals=%d",
                 pipeline_stats["cycles"], pipeline_stats["approvals"])
+    _write_dashboard_state(False, equity, initial_equity or equity, pnl, state, current_prices,
+                           regime_cache, pipeline_stats, orchestrator, last_risk_metrics,
+                           recent_signals_cache, recent_verdicts_cache)
+    if os.path.exists(BOT_STOP_FILE):
+        os.remove(BOT_STOP_FILE)
+    lock_handle.close()
+
+
+def _manage_exit(
+    config: Dict[str, Any], df: pd.DataFrame, state: TradingState, exchange: Exchange,
+    notifier: Notifier, symbol: str, pos: Dict[str, Any], current_price: float, dry_run: bool,
+    retrainer: Optional[_Retrainer] = None,
+) -> None:
+    """Trailing stop / take-profit for an open position (state persisted)."""
+    entry = pos["entry_price"]
+    pnl = (current_price - entry) / entry if entry > 0 else 0.0
+    if pos["side"] == "sell":
+        pnl = -pnl  # a short gains when the price falls
+    trading_cfg = config.get("trading") or {}
+    take_profit_pct = trading_cfg.get("take_profit_percentage", 0.04)
+    if trading_cfg.get("dynamic_take_profit", {}).get("enabled"):
+        vol = float(df["volatility"].iloc[-1])
+        take_profit_pct = vol * trading_cfg["dynamic_take_profit"].get("volatility_multiplier", 2)
+    trailing_pct = trading_cfg.get("trailing_stop", {}).get("percentage", 0.01)
+
     try:
-        risk_agent_state = getattr(
-            getattr(orchestrator, "_risk_agent", None), "_state", {}
-        ) or {}
+        state.update_extreme(symbol, current_price)
+    except TradingStatePersistError as exc:  # in-memory extreme is updated; never skip the exit check
+        logger.error("[%s] Could not persist trailing extreme: %s", symbol, exc)
+    extreme = pos["extreme_price"]
+    if pos["side"] == "buy":
+        should_close = current_price < extreme * (1 - trailing_pct) or pnl > take_profit_pct
+        close_side = "sell"
+    else:
+        should_close = current_price > extreme * (1 + trailing_pct) or pnl > take_profit_pct
+        close_side = "buy"
+
+    if not should_close:
+        return
+    logger.info("[%s] Closing %s position | PnL=%.4f", symbol, pos["side"], pnl)
+    try:
+        closed = close_position_order(exchange, notifier, symbol, close_side, pos["amount"],
+                                      current_price, pnl, dry_run=dry_run)
+    except OrderStatusUnknownError as exc:
+        _handle_unknown_order(state, notifier, symbol, close_side, pos["amount"], exc)
+        return
+    if closed:
+        if dry_run:
+            state.paper_fill(close_side, pos["amount"], current_price)
+        TRADES.labels(symbol, close_side, str(round(current_price, 2)), str(round(pos["amount"], 6))).set(1)
+        state.close_position(symbol)
+        if retrainer is not None:
+            retrainer.record_close(pnl > 0, config, notifier)
+
+
+def _cache_dashboard_items(
+    orchestrator: TradingOrchestrator, symbol: str, regime_cache: Dict[str, Any],
+    recent_verdicts: list, recent_signals: list,
+) -> None:
+    last_regime = orchestrator._last_regime
+    if last_regime is not None:
+        REGIME_GAUGE.labels(symbol=symbol, regime=last_regime.regime_type).set(
+            REGIME_CODES.get(last_regime.regime_type, 0)
+        )
+        regime_cache[symbol] = {
+            "regime": last_regime.regime_type,
+            "confidence": last_regime.confidence,
+            "indicators": last_regime.indicator_values,
+        }
+        recent_verdicts.append({
+            "regime_type": last_regime.regime_type,
+            "confidence": last_regime.confidence,
+            "symbols": last_regime.symbols,
+            "timestamp": last_regime.timestamp,
+            "verdict_id": last_regime.verdict_id,
+            "indicator_values": last_regime.indicator_values,
+        })
+        del recent_verdicts[:-50]
+    last_signal = orchestrator._last_signal
+    if last_signal is not None:
+        recent_signals.append({
+            "symbol": last_signal.symbol,
+            "side": last_signal.side,
+            "size_pct": last_signal.size_pct,
+            "confidence": last_signal.confidence,
+            "strategy_name": last_signal.strategy_name,
+            "anomaly_type": last_signal.anomaly_type,
+            "anomaly_score": last_signal.anomaly_score,
+            "regime_verdict_id": last_signal.regime_verdict_id,
+            "signal_id": last_signal.signal_id,
+            "timestamp": last_signal.timestamp,
+        })
+        del recent_signals[:-50]
+
+
+def _write_dashboard_state(
+    running: bool, equity: float, initial_equity: Optional[float], pnl: Dict[str, float],
+    state: TradingState, current_prices: Dict[str, float], regime_cache: Dict[str, Any],
+    pipeline_stats: Dict[str, int], orchestrator: TradingOrchestrator,
+    last_risk_metrics: Dict[str, float], recent_signals: list, recent_verdicts: list,
+) -> None:
+    try:
         _write_bot_state(
-            running=False,
-            balance=current_balance if "current_balance" in dir() else initial_balance,
-            initial_balance=initial_balance,
-            daily_pnl_pct=0.0,
-            weekly_pnl_pct=0.0,
-            positions=positions,
-            entry_prices=entry_prices,
+            running=running,
+            balance=equity,
+            initial_balance=initial_equity or equity,
+            daily_pnl_pct=pnl.get("daily_pnl_pct", 0.0),
+            weekly_pnl_pct=pnl.get("weekly_pnl_pct", 0.0),
+            positions={s: p["side"] for s, p in state.positions.items()},
+            entry_prices={s: p["entry_price"] for s, p in state.positions.items()},
             current_prices=current_prices,
             regimes=regime_cache,
             pipeline_stats=dict(pipeline_stats),
-            risk_state=risk_agent_state,
+            risk_state=orchestrator.get_risk_state(),
             last_risk_metrics=dict(last_risk_metrics),
-            recent_signals=list(recent_signals_cache),
-            recent_verdicts=list(recent_verdicts_cache),
+            recent_signals=list(recent_signals),
+            recent_verdicts=list(recent_verdicts),
         )
-    except Exception:
-        pass
-    if os.path.exists(BOT_STOP_FILE):
-        os.remove(BOT_STOP_FILE)
+    except Exception as exc:
+        logger.warning("State write failed: %s", exc)
 
 
 if __name__ == "__main__":
     """Standalone entry point — runs the bot without Streamlit.
 
     Usage:
-        python -m scripts.bot                        # uses config.yaml
+        python -m scripts.bot                        # uses config.yaml (dry-run unless dry_run: false)
         python -m scripts.bot --config custom.yaml
         python -m scripts.bot --dry-run              # force dry-run mode
-        DRY_RUN=true python -m scripts.bot
+        DRY_RUN=true python -m scripts.bot           # force dry-run mode (can never enable live)
 
     Stops cleanly on Ctrl+C, SIGTERM, or when data/state/bot.stop is created.
     """
@@ -1202,8 +1275,4 @@ if __name__ == "__main__":
     with open(args.config) as f:
         cfg = yaml.safe_load(f)
 
-    # CLI flag takes priority, then env var, then config file
-    if args.dry_run or os.environ.get("DRY_RUN", "").lower() == "true":
-        cfg["dry_run"] = True
-
-    run_bot(cfg)
+    run_bot(cfg, dry_run=resolve_dry_run(cfg, args.dry_run))

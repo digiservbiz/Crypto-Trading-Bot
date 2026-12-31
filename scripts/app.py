@@ -45,6 +45,7 @@ BOT_STATE_PATH  = "data/state/bot-state.json"
 BOT_STOP_FILE   = "data/state/bot.stop"
 CHART_DATA_PATH = "data/state/chart-data.json"
 RISK_MEMORY_PATH = "data/memory/trading-risk.json"
+CIRCUIT_BREAKER_STATE_PATH = "data/circuit_breaker_state.json"
 SIGNALS_MEMORY_PATH = "data/memory/trading-signals.json"
 ANALYSIS_MEMORY_PATH = "data/memory/trading-analysis.json"
 BACKTESTS_MEMORY_PATH = "data/memory/trading-backtests.json"
@@ -476,13 +477,14 @@ with tab_overview:
     with right:
         st.subheader("🔒 Circuit Breakers")
         cbs = state.get("circuit_breakers", {})
-        risk_state = _load_json(RISK_MEMORY_PATH, {})
-        cb_log = risk_state.get("circuit_breaker_log", [])
+        cb_state = _load_json(CIRCUIT_BREAKER_STATE_PATH, {})
+        cb_log = cb_state.get("log", []) if isinstance(cb_state, dict) else []
 
         cb_definitions = [
-            ("daily_loss_halt",   "Daily Loss Halt",     "≥3% daily loss"),
-            ("weekly_reduction",  "Weekly Reduction",    "≥5% weekly loss"),
-            ("max_drawdown_halt", "Max Drawdown Halt",   "≥15% from peak (manual reset)"),
+            ("daily_loss_halt",   "Daily Loss Halt",     "risk.max_daily_loss_pct of equity, until next UTC day"),
+            ("weekly_reduction",  "Weekly Reduction",    "risk.max_weekly_loss_pct of equity, sizes halved 1 week"),
+            ("max_drawdown_halt", "Max Drawdown Halt",   "risk.max_drawdown_pct from equity peak (manual reset)"),
+            ("state_unreadable",  "State Unreadable",    "breaker state file corrupt — fail closed (manual reset)"),
             ("correlation_spike", "Correlation Spike",   ">0.85 pairwise correlation"),
             ("vix_spike",         "Volatility Spike",    ">2× 90-day ATR average"),
             ("concentration_limit","Concentration Limit","Single asset >10% portfolio"),
