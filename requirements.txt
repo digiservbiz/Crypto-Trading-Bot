@@ -26,7 +26,8 @@ arxiv
 openai>=1.0.0
 httpx
 pydantic>=2.0
-python-dotenvpytrends
+python-dotenv
+pytrends
 gym
 stable-baselines3[extra]
 hmmlearn
