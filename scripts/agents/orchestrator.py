@@ -363,3 +363,7 @@ class TradingOrchestrator:
             max_correlation: Current maximum pairwise correlation.
         """
         self.risk_analyst.update_correlation(max_correlation)
+
+    def reset_drawdown_halt(self, operator: str) -> None:
+        """Manually clear a latched drawdown halt (admin action only)."""
+        self.risk_analyst.reset_drawdown_halt(operator)

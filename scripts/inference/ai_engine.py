@@ -13,6 +13,7 @@ import torch
 import joblib
 import numpy as np
 
+from scripts.model_integrity import verify_model
 from scripts.quantmind_client import QuantMindClient
 
 logger = logging.getLogger(__name__)
@@ -56,6 +57,8 @@ class AIEngine:
                 "%s model not found at %s. Run training scripts first.", label, path
             )
             return None
+        if not verify_model(path, self.models_dir):
+            return None
         try:
             model = joblib.load(path)
             logger.info("%s model loaded from %s", label, path)
@@ -74,11 +77,19 @@ class AIEngine:
         from scripts.training.train_sequential import LitSequential, CryptoDataModule
 
         model_type = self.config["models"]["model_type"]
-        ckpt_name = f"{symbol.replace('/', '_')}_{volatility_type}_model.ckpt"
-        model_path = os.path.join(self.models_dir, model_type, ckpt_name)
+        base = symbol.replace('/', '_')
+        # Prefer a volatility-specific checkpoint; fall back to the generic one
+        # that train_sequential.py actually produces ({symbol}_model.ckpt).
+        candidates = [
+            os.path.join(self.models_dir, model_type, f"{base}_{volatility_type}_model.ckpt"),
+            os.path.join(self.models_dir, model_type, f"{base}_model.ckpt"),
+        ]
+        model_path = next((p for p in candidates if os.path.exists(p)), None)
 
-        if not os.path.exists(model_path):
-            logger.warning("Sequential model checkpoint not found: %s", model_path)
+        if model_path is None:
+            logger.warning("Sequential model checkpoint not found: %s", candidates)
+            return None
+        if not verify_model(model_path, self.models_dir):
             return None
 
         try:

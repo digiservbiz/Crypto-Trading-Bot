@@ -3,6 +3,8 @@ import sys
 
 def get_logger(name):
     logger = logging.getLogger(name)
+    if logger.handlers:  # already configured — don't stack duplicate handlers
+        return logger
     logger.setLevel(logging.INFO)
 
     # Create handlers

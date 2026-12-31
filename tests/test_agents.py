@@ -509,10 +509,9 @@ class TestRiskAnalyst:
         portfolio = _make_portfolio_state(balance=9_600, daily_pnl_pct=-0.04)
         df = _make_ohlcv(n=100)
         decision = agent.evaluate(signal, portfolio, df)
-        # Should trigger daily loss halt
-        if decision.circuit_breaker_triggered:
-            assert decision.decision == "reject"
-            assert "DAILY_LOSS" in (decision.circuit_breaker_reason or "")
+        assert decision.circuit_breaker_triggered
+        assert decision.decision == "reject"
+        assert "DAILY_LOSS" in (decision.circuit_breaker_reason or "")
 
     def test_returns_reject_on_drawdown_halt(self, config, tmp_path, monkeypatch):
         monkeypatch.setattr("scripts.agents.risk_analyst.RISK_MEMORY_PATH",
@@ -523,8 +522,9 @@ class TestRiskAnalyst:
         portfolio = _make_portfolio_state(balance=8_000, portfolio_peak=10_000)
         df = _make_ohlcv(n=100)
         decision = agent.evaluate(signal, portfolio, df)
-        if decision.circuit_breaker_triggered:
-            assert decision.decision == "reject"
+        assert decision.circuit_breaker_triggered
+        assert decision.decision == "reject"
+        assert "MAX_DRAWDOWN" in (decision.circuit_breaker_reason or "")
 
     def test_circuit_breaker_correlation_spike(self, config, tmp_path, monkeypatch):
         monkeypatch.setattr("scripts.agents.risk_analyst.RISK_MEMORY_PATH",
@@ -533,11 +533,15 @@ class TestRiskAnalyst:
         # Pre-load state with high correlation
         agent._state["max_pairwise_correlation"] = 0.92
         signal = _make_signal_proposal()
-        portfolio = _make_portfolio_state()
+        # Correlation only blocks positions that add to an existing book
+        portfolio = _make_portfolio_state(
+            open_positions={"ETH/USDT": {"side": "buy", "value": 500.0}}
+        )
         df = _make_ohlcv(n=100)
         decision = agent.evaluate(signal, portfolio, df)
-        if decision.circuit_breaker_triggered:
-            assert decision.decision == "reject"
+        assert decision.circuit_breaker_triggered
+        assert decision.decision == "reject"
+        assert "CORRELATION_SPIKE" in (decision.circuit_breaker_reason or "")
 
     def test_var_computed_and_present(self, config, tmp_path, monkeypatch):
         monkeypatch.setattr("scripts.agents.risk_analyst.RISK_MEMORY_PATH",

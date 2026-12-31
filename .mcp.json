@@ -4,7 +4,7 @@
       "command": "npx",
       "args": [
         "-y",
-        "ruflo@latest",
+        "ruflo@3.57.0",
         "mcp",
         "start"
       ],
@@ -22,7 +22,7 @@
       "command": "npx",
       "args": [
         "-y",
-        "ruv-swarm",
+        "ruv-swarm@1.0.20",
         "mcp",
         "start"
       ],
@@ -35,7 +35,7 @@
       "command": "npx",
       "args": [
         "-y",
-        "flow-nexus@latest",
+        "flow-nexus@0.1.128",
         "mcp",
         "start"
       ],

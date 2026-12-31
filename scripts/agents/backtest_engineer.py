@@ -38,6 +38,11 @@ TRAIN_MONTHS = 6
 TEST_MONTHS = 1
 MIN_WINDOWS = 3
 MIN_ROWS = 200
+NO_LOSS_PROFIT_FACTOR = 10.0  # reported when every trade wins (true value is unbounded)
+TRANSACTION_COST = 0.001        # 0.1% exchange fee per side
+SLIPPAGE = 0.0005               # 0.05% adverse fill per side (market orders)
+THRESHOLD_GRID = (1.0, 1.5, 2.0, 2.5, 3.0)  # z-thresholds tried on each training window
+MIN_TRAIN_TRADES = 5
 
 # Quality gate thresholds
 QUALITY_GATES = {
@@ -140,7 +145,9 @@ class BacktestEngineerAgent(BaseAgent):
 
             # ---- Compute aggregate metrics ----
             total_return, sharpe, sortino, max_drawdown, win_rate, profit_factor = \
-                self._compute_aggregate_metrics(all_trades, df)
+                self._compute_aggregate_metrics(
+                    all_trades, df, test_bars=sum(w["test_bars"] for w in wf_results)
+                )
 
             num_trades = len([t for t in all_trades if t.get("closed", True)])
 
@@ -284,26 +291,27 @@ class BacktestEngineerAgent(BaseAgent):
         try:
             strategy_type = strategy_config.get("strategy_type", "momentum")
 
-            # Compute training-period statistics for parameter setting
-            train_close = train_df["close"].values.astype(float)
-            train_returns = np.diff(train_close) / train_close[:-1]
-
-            # Parameters derived from training (simplified)
             lookback = strategy_config.get("parameters", {}).get("lookback", 20)
-            threshold = strategy_config.get("parameters", {}).get("threshold", 1.5)
+            default_threshold = strategy_config.get("parameters", {}).get("threshold", 1.5)
+            allow_short = strategy_config.get("allow_short", False)
 
-            # Simulate on test period
-            test_close = test_df["close"].values.astype(float)
-            test_volume = test_df["volume"].values.astype(float)
+            # Choose the z-threshold on the TRAINING window only, then apply it
+            # unchanged to the unseen test window.
+            threshold = self._tune_threshold(
+                train_df, strategy_type, lookback, default_threshold, allow_short
+            )
 
             trades = self._run_simulation(
-                close=test_close,
-                volume=test_volume,
+                close=test_df["close"].values.astype(float),
+                volume=test_df["volume"].values.astype(float),
                 strategy_type=strategy_type,
                 lookback=lookback,
                 z_threshold=threshold,
-                transaction_cost=0.001,  # 0.1% per trade
+                transaction_cost=TRANSACTION_COST,
+                open_=test_df["open"].values.astype(float),
+                allow_short=allow_short,
             )
+            test_years = len(test_df) / self._bars_per_year(test_df)
 
             if not trades:
                 return None
@@ -316,12 +324,12 @@ class BacktestEngineerAgent(BaseAgent):
             if len(trade_returns) < 2:
                 return None
 
-            sharpe = self._compute_sharpe(np.array(trade_returns))
+            sharpe = self._compute_sharpe(np.array(trade_returns), years=test_years)
             max_dd = self._compute_max_drawdown(trade_returns)
             win_rate = len(wins) / len(trades)
             gross_profit = sum(t["return"] for t in wins)
             gross_loss = abs(sum(t["return"] for t in losses))
-            profit_factor = gross_profit / gross_loss if gross_loss > 0 else 2.0
+            profit_factor = gross_profit / gross_loss if gross_loss > 0 else (NO_LOSS_PROFIT_FACTOR if gross_profit > 0 else 0.0)
 
             return {
                 "window": window_num,
@@ -331,6 +339,8 @@ class BacktestEngineerAgent(BaseAgent):
                 "win_rate": round(win_rate, 4),
                 "profit_factor": round(profit_factor, 4),
                 "num_trades": len(trades),
+                "threshold": threshold,
+                "test_bars": len(test_df),
             }
 
         except Exception as exc:
@@ -338,6 +348,38 @@ class BacktestEngineerAgent(BaseAgent):
                 f"Window {window_num} simulation failed: {exc}", level="warning"
             )
             return None
+
+    def _tune_threshold(
+        self,
+        train_df: pd.DataFrame,
+        strategy_type: str,
+        lookback: int,
+        default_threshold: float,
+        allow_short: bool,
+    ) -> float:
+        """Pick the z-threshold with the best mean trade return on training data.
+
+        Falls back to the configured threshold when no candidate produces
+        at least MIN_TRAIN_TRADES trades.
+        """
+        best, best_score = default_threshold, -np.inf
+        for candidate in THRESHOLD_GRID:
+            trades = self._run_simulation(
+                close=train_df["close"].values.astype(float),
+                volume=train_df["volume"].values.astype(float),
+                strategy_type=strategy_type,
+                lookback=lookback,
+                z_threshold=candidate,
+                transaction_cost=TRANSACTION_COST,
+                open_=train_df["open"].values.astype(float),
+                allow_short=allow_short,
+            )
+            if len(trades) < MIN_TRAIN_TRADES:
+                continue
+            score = float(np.mean([t["return"] for t in trades]))
+            if score > best_score:
+                best, best_score = candidate, score
+        return best
 
     def _run_simulation(
         self,
@@ -347,8 +389,16 @@ class BacktestEngineerAgent(BaseAgent):
         lookback: int,
         z_threshold: float,
         transaction_cost: float,
+        open_: Optional[np.ndarray] = None,
+        allow_short: bool = False,
+        slippage: float = SLIPPAGE,
     ) -> List[Dict[str, Any]]:
-        """Run a single simulation of the strategy over the given data.
+        """Simulate the strategy without lookahead.
+
+        A signal is computed from bar i's close and filled at bar i+1's open
+        (the first price actually tradable after the signal), with fees and
+        slippage on both sides. A position still open at the end of the data
+        is closed at the final close and marked forced_exit.
 
         Args:
             close: Closing price array.
@@ -356,79 +406,81 @@ class BacktestEngineerAgent(BaseAgent):
             strategy_type: "momentum" | "mean-reversion" | "adaptive"
             lookback: Rolling window for statistics.
             z_threshold: Z-score threshold for entry.
-            transaction_cost: Per-trade cost fraction.
+            transaction_cost: Fee fraction per side.
+            open_: Opening prices; defaults to the previous close if omitted.
+            allow_short: Whether short entries are allowed (False for spot).
+            slippage: Adverse fill fraction per side.
 
         Returns:
             List of trade dicts with entry, exit, return, direction.
         """
-        trades = []
-        position = None
+        if open_ is None:
+            open_ = np.concatenate(([close[0]], close[:-1]))
+        cost = transaction_cost + slippage
+        trades: List[Dict[str, Any]] = []
+        position: Optional[str] = None
         entry_price = 0.0
         entry_idx = 0
+        hold_periods = max(5, lookback // 4)
 
-        for i in range(lookback, len(close)):
+        def _entry_direction(z: float) -> Optional[str]:
+            if strategy_type == "momentum":
+                if z > z_threshold:
+                    return "long"
+                if z < -z_threshold:
+                    return "short"
+            elif strategy_type == "mean-reversion":
+                if z < -z_threshold:
+                    return "long"
+                if z > z_threshold:
+                    return "short"
+            elif strategy_type == "adaptive":
+                if abs(z) > z_threshold * 1.5:
+                    return "long" if z > 0 else "short"
+                if abs(z) > z_threshold:
+                    return "long" if z < 0 else "short"
+            return None
+
+        def _close_trade(exit_idx: int, raw_exit: float, forced: bool) -> None:
+            exit_price = raw_exit * (1 - cost if position == "long" else 1 + cost)
+            if position == "long":
+                trade_return = (exit_price - entry_price) / entry_price
+            else:
+                trade_return = (entry_price - exit_price) / entry_price
+            trades.append({
+                "entry_idx": entry_idx,
+                "exit_idx": exit_idx,
+                "direction": position,
+                "entry_price": entry_price,
+                "exit_price": exit_price,
+                "return": float(trade_return),
+                "closed": True,
+                "forced_exit": forced,
+            })
+
+        # Signals use bars up to i; fills happen at open[i + 1].
+        for i in range(lookback, len(close) - 1):
             window = close[i - lookback:i]
-            mean = np.mean(window)
             std = np.std(window, ddof=1)
             if std == 0:
                 continue
-
-            z = (close[i] - mean) / std
-            current = close[i]
+            z = (close[i] - np.mean(window)) / std
+            next_open = open_[i + 1]
 
             if position is None:
-                # Entry logic
-                if strategy_type == "momentum":
-                    if z > z_threshold:
-                        position = "long"
-                        entry_price = current * (1 + transaction_cost)
-                        entry_idx = i
-                    elif z < -z_threshold:
-                        position = "short"
-                        entry_price = current * (1 - transaction_cost)
-                        entry_idx = i
-                elif strategy_type == "mean-reversion":
-                    if z < -z_threshold:
-                        position = "long"
-                        entry_price = current * (1 + transaction_cost)
-                        entry_idx = i
-                    elif z > z_threshold:
-                        position = "short"
-                        entry_price = current * (1 - transaction_cost)
-                        entry_idx = i
-                elif strategy_type == "adaptive":
-                    # Blend: momentum for high z, mean-reversion for moderate z
-                    if abs(z) > z_threshold * 1.5:
-                        direction = "long" if z > 0 else "short"
-                        position = direction
-                        entry_price = current * (1 + transaction_cost * (1 if z > 0 else -1))
-                        entry_idx = i
-                    elif abs(z) > z_threshold:
-                        direction = "long" if z < 0 else "short"
-                        position = direction
-                        entry_price = current * (1 + transaction_cost * (1 if z < 0 else -1))
-                        entry_idx = i
+                direction = _entry_direction(z)
+                if direction == "short" and not allow_short:
+                    direction = None
+                if direction is not None:
+                    position = direction
+                    entry_price = next_open * (1 + cost if direction == "long" else 1 - cost)
+                    entry_idx = i + 1
+            elif (i + 1) - entry_idx >= hold_periods or abs(z) < 0.5:
+                _close_trade(i + 1, next_open, forced=False)
+                position = None
 
-            else:
-                # Exit logic: hold for lookback/4 periods or reverse signal
-                hold_periods = max(5, lookback // 4)
-                if i - entry_idx >= hold_periods or abs(z) < 0.5:
-                    exit_price = current * (1 - transaction_cost if position == "long" else 1 + transaction_cost)
-                    if position == "long":
-                        trade_return = (exit_price - entry_price) / entry_price
-                    else:
-                        trade_return = (entry_price - exit_price) / entry_price
-
-                    trades.append({
-                        "entry_idx": entry_idx,
-                        "exit_idx": i,
-                        "direction": position,
-                        "entry_price": entry_price,
-                        "exit_price": exit_price,
-                        "return": float(trade_return),
-                        "closed": True,
-                    })
-                    position = None
+        if position is not None:
+            _close_trade(len(close) - 1, close[-1], forced=True)
 
         return trades
 
@@ -437,17 +489,16 @@ class BacktestEngineerAgent(BaseAgent):
         df: pd.DataFrame,
         strategy_config: Dict[str, Any],
     ) -> float:
-        """Run Monte Carlo via bootstrapping of the strategy's actual trade returns.
+        """Test whether the strategy's mean trade return is significantly positive.
 
-        Tests the null hypothesis: "the strategy's returns are indistinguishable
-        from random sampling of the same distribution."
+        Null hypothesis: the strategy has no edge — each trade was equally
+        likely to win or lose by the same amount.
 
         Method:
         1. Run the strategy once on the full dataset to get actual trade returns.
-        2. Bootstrap-resample those trade returns 1000 times.
-        3. For each resample, compute cumulative return.
-        4. p-value = fraction of simulations that beat zero return (under random ordering).
-        5. Low p-value (<0.05) means the strategy's ORDERING matters — not just the magnitude.
+        2. 1000 times, randomly flip the sign of each trade return.
+        3. p-value = share of sign-flipped runs whose mean is >= the actual mean.
+        4. One-sided: losing strategies get a high p-value and fail the gate.
 
         Args:
             df: Full OHLCV DataFrame.
@@ -471,7 +522,9 @@ class BacktestEngineerAgent(BaseAgent):
                 strategy_type=strategy_type,
                 lookback=lookback,
                 z_threshold=threshold,
-                transaction_cost=0.001,
+                transaction_cost=TRANSACTION_COST,
+                open_=df["open"].values.astype(float),
+                allow_short=strategy_config.get("allow_short", False),
             )
 
             if len(actual_trades) < 10:
@@ -479,30 +532,26 @@ class BacktestEngineerAgent(BaseAgent):
 
             trade_returns = np.array([t["return"] for t in actual_trades])
             actual_cumulative = float(np.prod(1 + trade_returns) - 1)
+            actual_mean = float(np.mean(trade_returns))
 
-            # Step 2: Bootstrap the strategy returns (resample trade order)
+            # Step 2: Sign-flip permutation test (one-sided).
+            # H0: the strategy has no edge, so each trade return is equally
+            # likely to have been a loss of the same size. Randomly flipping
+            # signs builds that null distribution of the mean trade return.
             rng = np.random.default_rng(seed=42)
-            beat_count = 0
-
+            at_least_as_good = 0
             for _ in range(MONTE_CARLO_RUNS):
-                # Resample trade returns with replacement (same trades, random order)
-                resampled = rng.choice(trade_returns, size=len(trade_returns), replace=True)
-                sim_cumulative = float(np.prod(1 + resampled) - 1)
-                if sim_cumulative > 0:
-                    beat_count += 1
+                signs = rng.choice((-1.0, 1.0), size=len(trade_returns))
+                if float(np.mean(trade_returns * signs)) >= actual_mean:
+                    at_least_as_good += 1
 
-            # Fraction of simulations that produced positive returns
-            fraction_positive = beat_count / MONTE_CARLO_RUNS
-
-            # Under H0 (random order), expect ~50% positive simulations.
-            # One-tailed test: is strategy significantly better than random ordering?
-            # p-value = probability that a truly random strategy has this many positive runs
-            z = (fraction_positive - 0.5) / math.sqrt(0.25 / MONTE_CARLO_RUNS)
-            p_value = max(0.001, 1.0 - self._normal_cdf(abs(z)))
+            # Losing strategies (actual_mean <= 0) get p >= ~0.5 and fail the gate.
+            p_value = (at_least_as_good + 1) / (MONTE_CARLO_RUNS + 1)
 
             self.log_decision(
-                f"Monte Carlo: {beat_count}/{MONTE_CARLO_RUNS} positive simulations | "
-                f"actual_cumulative={actual_cumulative:.4f} | p-value={p_value:.4f}"
+                f"Monte Carlo sign-flip: {at_least_as_good}/{MONTE_CARLO_RUNS} null runs >= actual | "
+                f"mean_trade={actual_mean:.5f} actual_cumulative={actual_cumulative:.4f} | "
+                f"p-value={p_value:.4f}"
             )
 
             return float(p_value)
@@ -521,14 +570,19 @@ class BacktestEngineerAgent(BaseAgent):
         self,
         trades: List[Dict[str, Any]],
         df: pd.DataFrame,
+        test_bars: Optional[int] = None,
     ) -> Tuple[float, float, float, float, float, float]:
         """Compute aggregate performance metrics from all trades.
+
+        test_bars is the number of out-of-sample bars the trades came from
+        (defaults to len(df)); it sets the trades-per-year annualization.
 
         Returns:
             Tuple of (total_return, sharpe, sortino, max_drawdown, win_rate, profit_factor)
         """
         if not trades:
             return 0.0, 0.0, 0.0, 0.0, 0.0, 0.0
+        test_bars = test_bars if test_bars is not None else len(df)
 
         trade_returns = [t["return"] for t in trades]
         wins = [r for r in trade_returns if r > 0]
@@ -537,15 +591,18 @@ class BacktestEngineerAgent(BaseAgent):
         total_return = float(np.prod([1 + r for r in trade_returns]) - 1)
         ret_arr = np.array(trade_returns)
 
-        # Sharpe
+        # Annualize by trades per year over the tested period, not sqrt(252)
+        years = max(test_bars, 1) / self._bars_per_year(df)
+        trades_per_year = len(ret_arr) / years if years > 0 else len(ret_arr)
+
         mean_ret = float(np.mean(ret_arr))
         std_ret = float(np.std(ret_arr, ddof=1)) if len(ret_arr) > 1 else 1.0
-        sharpe = (mean_ret / std_ret * math.sqrt(252)) if std_ret > 0 else 0.0
+        sharpe = (mean_ret / std_ret * math.sqrt(trades_per_year)) if std_ret > 0 else 0.0
 
         # Sortino (downside deviation only)
         downside = ret_arr[ret_arr < 0]
         downside_std = float(np.std(downside, ddof=1)) if len(downside) > 1 else std_ret
-        sortino = (mean_ret / downside_std * math.sqrt(252)) if downside_std > 0 else 0.0
+        sortino = (mean_ret / downside_std * math.sqrt(trades_per_year)) if downside_std > 0 else 0.0
 
         # Max drawdown
         max_drawdown = self._compute_max_drawdown(trade_returns)
@@ -556,7 +613,7 @@ class BacktestEngineerAgent(BaseAgent):
         # Profit factor
         gross_profit = sum(wins)
         gross_loss = abs(sum(losses))
-        profit_factor = gross_profit / gross_loss if gross_loss > 0 else (2.0 if gross_profit > 0 else 0.0)
+        profit_factor = gross_profit / gross_loss if gross_loss > 0 else (NO_LOSS_PROFIT_FACTOR if gross_profit > 0 else 0.0)
 
         return (
             round(total_return, 4),
@@ -576,15 +633,22 @@ class BacktestEngineerAgent(BaseAgent):
         drawdowns = (equity - peak) / peak
         return float(np.min(drawdowns))
 
-    def _compute_sharpe(self, returns: np.ndarray) -> float:
-        """Compute annualized Sharpe ratio from trade returns."""
+    def _compute_sharpe(self, returns: np.ndarray, years: Optional[float] = None) -> float:
+        """Annualized Sharpe ratio of per-trade returns.
+
+        Annualizes with sqrt(trades per year) over the `years` the trades span;
+        without `years` the ratio is returned per trade (not annualized).
+        """
         if len(returns) < 2:
             return 0.0
         mean_ret = float(np.mean(returns))
         std_ret = float(np.std(returns, ddof=1))
         if std_ret == 0:
             return 0.0
-        return float(mean_ret / std_ret * math.sqrt(252))
+        per_trade = mean_ret / std_ret
+        if not years or years <= 0:
+            return float(per_trade)
+        return float(per_trade * math.sqrt(len(returns) / years))
 
     def _evaluate_quality_gates(
         self,
@@ -621,16 +685,23 @@ class BacktestEngineerAgent(BaseAgent):
         df = df.reset_index(drop=True)
         return df
 
+    @staticmethod
+    def _bar_seconds(df: pd.DataFrame) -> float:
+        """Median bar interval in seconds (ccxt timestamps are milliseconds)."""
+        if "timestamp" in df.columns and len(df) > 1:
+            ts = df["timestamp"].values[:100].astype(float)
+            interval = float(np.median(np.diff(ts)))
+            if interval > 0:
+                # Millisecond epochs are ~1e12; second epochs ~1e9.
+                return interval / 1000.0 if ts[0] > 1e11 else interval
+        return 300.0  # Default: 5-minute bars
+
+    def _bars_per_year(self, df: pd.DataFrame) -> float:
+        return 365 * 86400 / self._bar_seconds(df)
+
     def _estimate_rows_per_month(self, df: pd.DataFrame) -> int:
         """Estimate rows per month based on data frequency."""
-        if "timestamp" in df.columns and len(df) > 1:
-            ts = df["timestamp"].values
-            interval_sec = float(np.median(np.diff(ts[:100])))
-            if interval_sec > 0:
-                rows_per_day = 86400 / interval_sec
-                return int(rows_per_day * 30)
-        # Default: 5-minute bars
-        return 288 * 30  # 8640
+        return max(1, int(30 * 86400 / self._bar_seconds(df)))
 
     def _get_period_string(self, df: pd.DataFrame) -> str:
         """Extract period string from DataFrame timestamps."""
