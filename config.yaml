@@ -101,9 +101,10 @@ signals:
   glassnode_api_key: ''
 
 risk:
-  max_daily_loss_pct: 3.0
-  max_drawdown_pct: 10.0
-  cooldown_hours: 4
+  # Circuit breaker (scripts/risk/circuit_breaker.py), all on TOTAL equity:
+  max_daily_loss_pct: 3.0     # halt new entries until the next UTC day
+  max_weekly_loss_pct: 5.0    # halve position sizes for one week
+  max_drawdown_pct: 10.0      # halt until `python -m scripts.reset_circuit_breaker`
   correlation_block: true
   max_total_exposure_pct: 60.0
 

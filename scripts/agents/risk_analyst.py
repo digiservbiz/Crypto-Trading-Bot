@@ -10,7 +10,6 @@ Any trade attempted without this authorization is a critical policy violation.
 Pipeline position: trading-strategist → risk-analyst → broker (ONLY if approved)
 """
 
-from datetime import datetime, timezone
 from typing import Dict, Optional, Any, List, Tuple
 import json
 import logging
@@ -23,11 +22,13 @@ import pandas as pd
 from scripts.agents.base_agent import (
     BaseAgent, AgentRole, SignalProposal, RiskDecision
 )
+from scripts.risk.circuit_breaker import CircuitBreaker
 
 
 logger = logging.getLogger(__name__)
 
-# Memory file path for circuit breaker state persistence
+# Risk-analyst telemetry (correlation, last decision). The daily, weekly and
+# drawdown latches live in the shared CircuitBreaker's own state file.
 RISK_MEMORY_PATH = "data/memory/trading-risk.json"
 
 # Risk thresholds
@@ -35,24 +36,16 @@ VAR_THRESHOLD = 0.02        # VaR must be <= 2% of portfolio
 CVAR_THRESHOLD = 0.03       # CVaR must be <= 3% of portfolio
 SHARPE_FULL_SIZE = 1.5      # Sharpe above this → full size
 SHARPE_HALF_SIZE = 1.0      # Sharpe above this → 50% size; below → reject
-MAX_DRAWDOWN_THRESHOLD = 0.15   # Max drawdown: 15%
-DAILY_LOSS_HALT_PCT = 0.03      # 3% daily loss → halt
-WEEKLY_LOSS_REDUCTION_PCT = 0.05  # 5% weekly loss → 50% size reduction
 CORRELATION_THRESHOLD = 0.85     # Max pairwise correlation
 CONCENTRATION_LIMIT = 0.10       # Max single-asset portfolio concentration
 VOLATILITY_SPIKE_RATIO = 2.0     # ATR ratio triggering size reduction
 KELLY_FRACTION = 0.25            # Quarter-Kelly for safety
 DEFAULT_VAR_HORIZON_HOURS = 24   # VaR/CVaR measured over a one-day holding period
-WEEKLY_REDUCTION_DURATION_S = 7 * 24 * 3600  # Weekly reduction lasts one week
 
 # Bars per year for each supported candle timeframe (crypto trades 24/7)
 _TIMEFRAME_SECONDS = {"m": 60, "h": 3600, "d": 86400, "w": 604800}
 
-# Hard breakers reject the signal outright; soft breakers shrink its size.
-HARD_BREAKERS = (
-    "MAX_DRAWDOWN_HALT", "DAILY_LOSS_HALT", "CONCENTRATION_LIMIT", "CORRELATION_SPIKE",
-    "STATE_UNREADABLE",
-)
+# Soft breakers shrink the size; every other breaker rejects the signal.
 SOFT_BREAKER_MULTIPLIERS = {"WEEKLY_REDUCTION": 0.5, "VIX_SPIKE": 0.25}
 
 
@@ -80,17 +73,27 @@ class RiskAnalystAgent(BaseAgent):
     INVARIANT: A trade MUST NOT be executed without an approved RiskDecision.
     """
 
-    def __init__(self, config: Dict[str, Any]) -> None:
+    def __init__(
+        self, config: Dict[str, Any], circuit_breaker: Optional[CircuitBreaker] = None
+    ) -> None:
         """Initialize the RiskAnalystAgent.
 
         Args:
             config: Full bot configuration dictionary.
+            circuit_breaker: The process-wide CircuitBreaker. The bot passes its
+                single instance so the loop and this gate share one latch state;
+                a fresh one (same state file) is created when omitted.
         """
         super().__init__(AgentRole.RISK_ANALYST, config)
         self._bars_per_year = _bars_per_year(config.get("data", {}).get("timeframe", "5m"))
-        horizon_hours = config.get("risk", {}).get("var_horizon_hours", DEFAULT_VAR_HORIZON_HOURS)
+        horizon_hours = (config.get("risk") or {}).get("var_horizon_hours", DEFAULT_VAR_HORIZON_HOURS)
         self._var_horizon_bars = max(1.0, self._bars_per_year / (365 * 24) * horizon_hours)
+        self._circuit_breaker = circuit_breaker or CircuitBreaker(config)
         self._state = self._load_state()
+
+    @property
+    def circuit_breaker(self) -> CircuitBreaker:
+        return self._circuit_breaker
 
     def evaluate(
         self,
@@ -271,43 +274,24 @@ class RiskAnalystAgent(BaseAgent):
     ) -> Tuple[Optional[str], List[str]]:
         """Check all circuit breakers.
 
-        Halts are latched in the persisted state so a restart cannot clear them:
-        the drawdown halt stays active until reset_drawdown_halt() is called,
-        the daily halt until the next UTC day, and the weekly reduction for one week.
+        Daily loss, weekly reduction and drawdown are owned by the shared
+        CircuitBreaker, which latches and persists them (drawdown until a
+        manual reset, daily until the next UTC day, weekly for one week).
+        Correlation, concentration and the volatility spike are evaluated here.
 
         Returns:
             (hard_reason, soft_breakers). hard_reason is None when no hard
             breaker fired; soft_breakers lists every active size reduction.
         """
-        now = time.time()
-        today = datetime.now(timezone.utc).date().isoformat()
-
         if self._state.get("state_unreadable"):
             return "STATE_UNREADABLE: risk state file could not be read — manual reset required", []
 
-        # CB4: Max drawdown (latched until manual reset)
-        if portfolio_peak > 0:
-            drawdown = (balance - portfolio_peak) / portfolio_peak
-            self._state["current_drawdown_pct"] = drawdown
-            if drawdown <= -MAX_DRAWDOWN_THRESHOLD and not self._state.get("drawdown_halt"):
-                reason = (
-                    f"MAX_DRAWDOWN_HALT: {drawdown*100:.2f}% drawdown "
-                    f"(threshold: {MAX_DRAWDOWN_THRESHOLD*100:.1f}%)"
-                )
-                self._state["drawdown_halt"] = {"reason": reason, "triggered_at": now}
-                self.log_decision(reason + " — latched until manual reset", level="warning")
-                self._log_circuit_breaker_event(reason)
-        if self._state.get("drawdown_halt"):
-            return f"MAX_DRAWDOWN_HALT: {self._state['drawdown_halt']['reason']}", []
-
-        # CB1: Daily loss halt (latched for the rest of the UTC day)
-        if daily_pnl_pct <= -DAILY_LOSS_HALT_PCT and self._state.get("daily_halt_date") != today:
-            reason = f"DAILY_LOSS_HALT: {daily_pnl_pct*100:.2f}% daily loss"
-            self._state["daily_halt_date"] = today
-            self.log_decision(reason, level="warning")
-            self._log_circuit_breaker_event(reason)
-        if self._state.get("daily_halt_date") == today:
-            return "DAILY_LOSS_HALT: daily loss limit hit — halted until next UTC day", []
+        hard, cb_soft = self._circuit_breaker.check(
+            daily_pnl_pct, weekly_pnl_pct, balance, portfolio_peak
+        )
+        if hard is not None:
+            self.log_decision(hard, level="warning")
+            return hard, []
 
         # CB3: Correlation spike — reject a position highly correlated with a holding.
         # With per-pair correlations, only the candidate vs. held symbols count;
@@ -341,16 +325,8 @@ class RiskAnalystAgent(BaseAgent):
             self.log_decision(reason, level="warning")
             return reason, []
 
-        soft: List[str] = []
-
-        # CB2: Weekly reduction (soft, lasts one week once triggered)
-        if weekly_pnl_pct <= -WEEKLY_LOSS_REDUCTION_PCT and now >= self._state.get("weekly_reduction_until", 0):
-            self._state["weekly_reduction_until"] = now + WEEKLY_REDUCTION_DURATION_S
-            reason = f"WEEKLY_REDUCTION: {weekly_pnl_pct*100:.2f}% weekly loss"
-            self.log_decision(reason + " — 50% size reduction for one week", level="warning")
-            self._log_circuit_breaker_event(reason)
-        if now < self._state.get("weekly_reduction_until", 0):
-            soft.append("WEEKLY_REDUCTION")
+        # CB2: Weekly reduction (soft, latched for one week by the CircuitBreaker)
+        soft: List[str] = [name for name in cb_soft if name in SOFT_BREAKER_MULTIPLIERS]
 
         # CB5: Volatility spike (soft)
         if atr_ratio > VOLATILITY_SPIKE_RATIO:
@@ -467,61 +443,63 @@ class RiskAnalystAgent(BaseAgent):
         kelly_quarter = KELLY_FRACTION * kelly_full
         return min(kelly_quarter, proposed_size)
 
-    def _log_circuit_breaker_event(self, reason: str) -> None:
-        """Append a circuit breaker event to the persistent log."""
-        log = self._state.get("circuit_breaker_log", [])
-        log.append({"reason": reason, "timestamp": time.time()})
-        self._state["circuit_breaker_log"] = log[-50:]  # Keep last 50
-        self._save_state()
+    @staticmethod
+    def _default_state() -> Dict[str, Any]:
+        return {"max_pairwise_correlation": 0.0}
 
     def _load_state(self) -> Dict[str, Any]:
-        """Load persistent circuit breaker state from disk.
+        """Load the risk-analyst telemetry file.
 
-        A missing file means a first run. An unreadable file fails closed: all
-        trading is rejected until an operator resets the state.
+        A missing file means a first run. An unreadable or malformed file fails
+        closed (every signal rejected with STATE_UNREADABLE) until the operator
+        reset, which moves it aside; it is never silently overwritten.
         """
-        os.makedirs(os.path.dirname(RISK_MEMORY_PATH), exist_ok=True)
-        if os.path.exists(RISK_MEMORY_PATH):
-            try:
-                with open(RISK_MEMORY_PATH, "r") as f:
-                    return json.load(f)
-            except (json.JSONDecodeError, IOError) as exc:
-                logger.critical(
-                    "Risk state %s is unreadable (%s) — refusing to trade until reset",
-                    RISK_MEMORY_PATH, exc,
-                )
-                return {"state_unreadable": True, "circuit_breaker_log": []}
-        return {
-            "current_drawdown_pct": 0.0,
-            "max_pairwise_correlation": 0.0,
-            "drawdown_halt": None,
-            "daily_halt_date": None,
-            "weekly_reduction_until": 0,
-            "circuit_breaker_log": [],
-        }
+        if not os.path.exists(RISK_MEMORY_PATH):
+            return self._default_state()
+        try:
+            with open(RISK_MEMORY_PATH, "r") as f:
+                loaded = json.load(f)
+            if not isinstance(loaded, dict):
+                raise ValueError(f"expected an object, got {type(loaded).__name__}")
+            corr = loaded.get("max_pairwise_correlation", 0.0)
+            if isinstance(corr, bool) or not isinstance(corr, (int, float)) or not math.isfinite(corr):
+                raise ValueError(f"max_pairwise_correlation is not a finite number: {corr!r}")
+            state = self._default_state()
+            state.update(loaded)
+            return state
+        except (OSError, ValueError) as exc:  # json.JSONDecodeError is a ValueError
+            logger.critical(
+                "Risk state %s is unreadable (%s) — refusing to trade until "
+                "`python -m scripts.reset_circuit_breaker` is run", RISK_MEMORY_PATH, exc,
+            )
+            return {"state_unreadable": True}
 
     def _save_state(self) -> None:
-        """Persist circuit breaker state atomically (temp file + rename)."""
+        """Persist telemetry atomically (temp file + fsync + rename)."""
+        if self._state.get("state_unreadable"):
+            return  # keep the unreadable file for inspection
+        tmp_path = f"{RISK_MEMORY_PATH}.{os.getpid()}.tmp"
         try:
-            os.makedirs(os.path.dirname(RISK_MEMORY_PATH), exist_ok=True)
-            tmp_path = RISK_MEMORY_PATH + ".tmp"
+            os.makedirs(os.path.dirname(RISK_MEMORY_PATH) or ".", exist_ok=True)
             with open(tmp_path, "w") as f:
                 json.dump(self._state, f, indent=2, default=str)
                 f.flush()
                 os.fsync(f.fileno())
             os.replace(tmp_path, RISK_MEMORY_PATH)
-        except IOError as exc:
-            logger.error("Could not save risk state: %s", exc)
+        except OSError as exc:
+            logger.error("Could not save risk telemetry: %s", exc)
 
     def reset_drawdown_halt(self, operator: str) -> None:
-        """Clear a latched drawdown halt or unreadable-state lock. Manual action only."""
-        log = self._state.get("circuit_breaker_log", [])
-        log.append({"reason": f"MANUAL_RESET by {operator}", "timestamp": time.time()})
-        self._state["circuit_breaker_log"] = log[-50:]
-        self._state["drawdown_halt"] = None
-        self._state.pop("state_unreadable", None)
-        self._save_state()
-        logger.warning("Drawdown halt manually reset by %s", operator)
+        """Manual operator action: clear the CircuitBreaker's drawdown halt or
+        unreadable-state lock, and an unreadable telemetry file (moved aside)."""
+        self._circuit_breaker.reset_drawdown_halt(operator)
+        if self._state.get("state_unreadable"):
+            if os.path.exists(RISK_MEMORY_PATH):
+                backup = f"{RISK_MEMORY_PATH}.corrupt.{int(time.time())}"
+                os.replace(RISK_MEMORY_PATH, backup)
+                logger.warning("Unreadable risk telemetry moved to %s", backup)
+            self._state = self._default_state()
+            self._save_state()
 
     def _update_state(self, updates: Dict[str, Any]) -> None:
         """Update and persist state."""
@@ -571,8 +549,10 @@ class RiskAnalystAgent(BaseAgent):
         )
 
     def get_risk_state(self) -> Dict[str, Any]:
-        """Return current persistent risk state for dashboard/monitoring."""
-        return dict(self._state)
+        """Return risk telemetry plus the CircuitBreaker status for monitoring."""
+        state = dict(self._state)
+        state["circuit_breaker"] = self._circuit_breaker.status()
+        return state
 
     def update_correlation(self, max_correlation: float) -> None:
         """Update the maximum pairwise correlation in state.

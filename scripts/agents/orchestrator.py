@@ -22,6 +22,7 @@ from scripts.agents.base_agent import (
 from scripts.agents.market_analyst import MarketAnalystAgent
 from scripts.agents.trading_strategist import TradingStrategistAgent
 from scripts.agents.risk_analyst import RiskAnalystAgent
+from scripts.risk.circuit_breaker import CircuitBreaker
 
 
 logger = logging.getLogger(__name__)
@@ -43,11 +44,15 @@ class TradingOrchestrator:
             # Execute trade with decision.adjusted_size_pct
     """
 
-    def __init__(self, config: Dict[str, Any]) -> None:
+    def __init__(
+        self, config: Dict[str, Any], circuit_breaker: Optional[CircuitBreaker] = None
+    ) -> None:
         """Initialize the TradingOrchestrator with all three live-pipeline agents.
 
         Args:
             config: Full bot configuration dictionary from config.yaml.
+            circuit_breaker: The bot's single CircuitBreaker, shared with the
+                risk analyst so there is one latch state per process.
         """
         self.config = config
         self.logger = logging.getLogger("orchestrator")
@@ -55,7 +60,7 @@ class TradingOrchestrator:
         # Instantiate live pipeline agents
         self.market_analyst = MarketAnalystAgent(config)
         self.trading_strategist = TradingStrategistAgent(config)
-        self.risk_analyst = RiskAnalystAgent(config)
+        self.risk_analyst = RiskAnalystAgent(config, circuit_breaker=circuit_breaker)
 
         # Pipeline execution state
         self._pipeline_count = 0
