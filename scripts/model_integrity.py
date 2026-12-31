@@ -83,14 +83,14 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--models-dir", default="models")
     parser.add_argument("--record-all", action="store_true",
-                        help="Record hashes for every .joblib/.ckpt file under models-dir")
+                        help="Record hashes for every .joblib/.ckpt/.zip file under models-dir")
     args = parser.parse_args()
     if not args.record_all:
         parser.print_help()
         return
     for root, _, files in os.walk(args.models_dir):
         for name in files:
-            if name.endswith((".joblib", ".ckpt")):
+            if name.endswith((".joblib", ".ckpt", ".zip")):
                 path = os.path.join(root, name)
                 record_model(path, args.models_dir)
                 print("recorded", path)

@@ -8,6 +8,7 @@ import pandas as pd
 
 logger = logging.getLogger(__name__)
 
+_MODELS_DIR = "models"
 _MODEL_PATH = "models/regime/detector.joblib"
 
 # Component labels are assigned after fitting by sorting on mean return
@@ -48,9 +49,18 @@ class RegimeDetector:
 
         os.makedirs(os.path.dirname(_MODEL_PATH), exist_ok=True)
         dump(gm, _MODEL_PATH)
+        from scripts.model_integrity import record_model
+        record_model(_MODEL_PATH, _MODELS_DIR)
         logger.info("Regime detector trained and saved to %s", _MODEL_PATH)
 
     def _load(self) -> None:
+        if not os.path.exists(_MODEL_PATH):
+            logger.debug("Regime detector model not found at %s", _MODEL_PATH)
+            return
+        # joblib files are pickles: refuse anything not in the hash manifest.
+        from scripts.model_integrity import verify_model
+        if not verify_model(_MODEL_PATH, _MODELS_DIR):
+            return
         try:
             from joblib import load
             self._model = load(_MODEL_PATH)

@@ -142,13 +142,20 @@ class RLAgent:
             os.makedirs(save_path, exist_ok=True)
             path = os.path.join(save_path, "ppo_crypto")
             self._model.save(path)
+            from scripts.model_integrity import record_model
+            record_model(path + ".zip", "models")
             self._model_path = path
             logger.info("RL agent trained and saved to %s", path)
         except Exception as exc:
             logger.error("RL agent training failed: %s", exc)
 
     def load(self, path: str) -> None:
-        """Load a saved PPO model."""
+        """Load a saved PPO model (refused unless its hash is in the manifest)."""
+        from scripts.model_integrity import verify_model
+        zip_path = path if path.endswith(".zip") else path + ".zip"
+        if not os.path.exists(zip_path) or not verify_model(zip_path, "models"):
+            logger.debug("RL agent model %s missing or unverified — not loaded", zip_path)
+            return
         try:
             from stable_baselines3 import PPO
             self._model = PPO.load(path)
